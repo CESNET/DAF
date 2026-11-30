@@ -350,9 +350,7 @@ class DAFRunner(Configurable):
 
         if self.daf_config["data_export"] and new_ips:
             self.export_ip_data(ip_addresses)
-            self.statistics.log(ip_addresses, flows)
-        else:
-            self.statistics.log(ip_addresses, None)
+        self.statistics.log(ip_addresses, flows)
 
 
 class WindowedDAFRunner(DAFRunner):
@@ -532,7 +530,9 @@ class WindowedDAFRunner(DAFRunner):
 
         logger.info("Process reannotation in windows:")
         previous_ips = IPDataFile(self.arg.reannotation).load()
-        if any(not ip.window_results for ip in previous_ips):
+        # IPs added only by IP sources (e.g. Nmap) have no window history, so at least one
+        # IP with window history is enough to recognize data produced by time windowing.
+        if not any(ip.window_results for ip in previous_ips):
             raise ValueError("DAF:: windowed reannotation requires data produced by time windowing")
 
         saved_results, _ = self.resolver.extend(previous_ips, [], window_size=self.window_config.size)
@@ -570,6 +570,13 @@ class WindowedDAFRunner(DAFRunner):
                     if name not in ip.annotations:
                         ip.add_annotation(name, annotation)
                 ip.data = {**previous.data, **ip.data}
+            # Keep saved IPs without window history (from IP sources) unchanged.
+            resolved = {str(ip.ip_addr) for ip in ip_addresses}
+            ip_addresses += [
+                ip
+                for ip in previous_ips
+                if not ip.window_results and str(ip.ip_addr) not in resolved
+            ]
         else:
             ip_addresses = list(previous_ips)
             unseen_ips = []

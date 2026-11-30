@@ -6,9 +6,10 @@ import json
 import pandas as pd
 
 from annotation import Annotation
-from core import Detector, FlowAnnotator, IPAnnotator
+from core import Detector, FlowAnnotator, IPAnnotator, IPSource
 from daf import DAFApplication
 from helpers import daf_config
+from ip import IP
 
 START = pd.Timestamp("2026-01-01T10:00:00Z")
 
@@ -46,6 +47,15 @@ class FlagDetector(Detector):
         return {"detected": bool(flows["NAT"].any())}
 
 
+class SourceAnnotator(GroupAnnotator, IPSource):
+    """IP source adding an IP that is not in the dataset, like the Nmap annotator."""
+
+    name = "source_annotator"
+
+    def provide_ips(self):
+        return "source", [IP("192.0.2.1")]
+
+
 def write_flows(path, rows):
     """Write flows given as (minute, ip, os, nat) tuples."""
 
@@ -73,8 +83,13 @@ def modules_for(config):
     return [GroupAnnotator(config), OSAnnotator(config), FlagDetector(config)]
 
 
-def run_daf(dataset, config, modules):
-    arg = argparse.Namespace(dataset=str(dataset), reannotation=None, d=",", logfile=False)
+def run_daf(dataset, config, modules, reannotation=None):
+    arg = argparse.Namespace(
+        dataset=str(dataset),
+        reannotation=None if reannotation is None else str(reannotation),
+        d=",",
+        logfile=False,
+    )
     DAFApplication(arg, config, modules).create_runner().run()
 
 
@@ -115,6 +130,27 @@ def test_windowed_run(tmp_path):
     assert modules[1].seen.count("10.0.0.2") == 1
     ip_data = {ip["ip_addr"]: ip for ip in json.loads((tmp_path / "flows_ip_data.json").read_text())}
     assert ip_data["10.0.0.1"]["annotations"]["os_annotator"]["os_family"] == "linux"
+
+
+def test_windowed_reannotation_keeps_source_ips(tmp_path):
+    """IPs of IP sources have no window history and must not break windowed reannotation."""
+
+    dataset = tmp_path / "flows.csv"
+    write_flows(dataset, [(0, "10.0.0.1", "linux", False)])
+    windowing = {"enabled": True, "type": "time", "size": "15min", "timestamp_field": "TIME_FIRST"}
+    config = daf_config(source_annotator={}, os_annotator={})
+    config["daf"].update(windowing=windowing)
+    run_daf(dataset, config, [SourceAnnotator(config), OSAnnotator(config)])
+
+    new_dataset = tmp_path / "new.csv"
+    write_flows(new_dataset, [(0, "10.0.0.1", "linux", False), (16, "10.0.0.2", "windows", False)])
+    modules = [SourceAnnotator(config), OSAnnotator(config)]
+    run_daf(new_dataset, config, modules, reannotation=tmp_path / "flows_ip_data.json")
+
+    # The source IP is kept from the saved state, IP modules run only for the new IP.
+    assert modules[0].calls == {"10.0.0.2": 1}
+    annotation_list = pd.read_csv(tmp_path / "new_ip_annotation_list_reannotation.csv")
+    assert sorted(annotation_list["ip_address"]) == ["10.0.0.1", "10.0.0.2", "192.0.2.1"]
 
 
 def test_ip_both_source_and_destination(tmp_path):
