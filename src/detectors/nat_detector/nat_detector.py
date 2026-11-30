@@ -142,7 +142,7 @@ class NATDetector(Detector):
     If ``model_path`` is configured, the flows of every IP are classified by the
     :class:`NATClassifier` stored in the file, see :func:`_load_classifier`. Otherwise
     an IP is flagged as a possible multi-device if its flows contain at least
-    ``min_unique_ttl`` distinct TTL counts and ``min_unique_src_ports`` distinct
+    ``min_unique_ttl`` distinct TTL values and ``min_unique_src_ports`` distinct
     source ports. Zero values are ignored.
     """
 
@@ -206,8 +206,7 @@ class NATDetector(Detector):
         port_field = self.daf_config["src_port_field"]
 
         ttl = flows.loc[flows[ttl_field] != 0, [src, ttl_field]]
-        ttl_counts = ttl.groupby([src, ttl_field]).size()
-        unique_ttl = ttl_counts.groupby(level=0).nunique()
+        unique_ttl = ttl.groupby(src)[ttl_field].nunique()
         ports = flows.loc[flows[port_field] != 0, [src, port_field]]
         unique_ports = ports.groupby(src)[port_field].nunique()
         unique_ttl = {str(key): int(value) for key, value in unique_ttl.items()}
@@ -259,7 +258,7 @@ class NATDetector(Detector):
         ttl_values = ttl_values[ttl_values != 0]
         src_ports = src_ports[src_ports != 0]
 
-        unique_ttl_values = int(ttl_values.value_counts().nunique())
+        unique_ttl_values = int(ttl_values.nunique())
         unique_src_ports = int(src_ports.nunique())
 
         return {
