@@ -22,7 +22,6 @@ import re
 
 # Standard libraries imports
 import sys
-import time
 from argparse import RawTextHelpFormatter
 
 import pandas as pd

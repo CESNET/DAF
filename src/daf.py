@@ -151,9 +151,8 @@ class DAFApplication:
 
         parser.add_argument(
             "--config",
-            help="Define path to DAFs configuration file. Default: './daf_config.yml'",
+            help="Path to the DAF configuration file.",
             type=str,
-            default="daf_config.yml",
             required=True,
         )
 

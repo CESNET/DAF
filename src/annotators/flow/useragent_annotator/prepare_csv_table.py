@@ -32,11 +32,9 @@ import re
 import sys
 import time
 from argparse import RawTextHelpFormatter
-from pprint import pprint
 
 # Local application imports
 import create_placeholder
-import numpy as np
 import pandas as pd
 
 CHUNKSIZE = 100000
@@ -234,14 +232,14 @@ def aggregate_file_with_statistics(arg, keywords):
             writer = csv.DictWriter(csvfile, fieldnames=OUTPUT_COLUMNS)
             for key in browser_useragents.keys():
                 writer.writerow(browser_useragents[key])
-    except IOError as e:
+    except IOError:
         print("I/O error")
     try:
         with open(arg.output + "others_useragents.csv", "a") as csvfile:
             writer = csv.DictWriter(csvfile, fieldnames=OUTPUT_COLUMNS)
             for key in other_useragents.keys():
                 writer.writerow(other_useragents[key])
-    except IOError as e:
+    except IOError:
         print("I/O error")
 
 
@@ -327,7 +325,7 @@ def aggregate_file(arg, keywords):
                     for k in browser_keys:
                         browser_useragents[k] = None
                     browser_keys.clear()
-            except IOError as e:
+            except IOError:
                 print("I/O error")
             try:
                 with open(arg.output + "others_useragents.csv", "w") as csvfile:
@@ -338,7 +336,7 @@ def aggregate_file(arg, keywords):
                     for k in other_keys:
                         other_useragents[k] = None
                     other_keys.clear()
-            except IOError as e:
+            except IOError:
                 print("I/O error")
         else:
             try:
@@ -349,7 +347,7 @@ def aggregate_file(arg, keywords):
                     for k in browser_keys:
                         browser_useragents[k] = None
                     browser_keys.clear()
-            except IOError as e:
+            except IOError:
                 print("I/O error")
             try:
                 with open(arg.output + "others_useragents.csv", "a") as csvfile:
@@ -359,7 +357,7 @@ def aggregate_file(arg, keywords):
                     for k in other_keys:
                         other_useragents[k] = None
                     other_keys.clear()
-            except IOError as e:
+            except IOError:
                 print("I/O error")
 
 
