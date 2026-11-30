@@ -12,14 +12,14 @@ Description: Shared abstractions for machine-learning detectors.
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar, Union
 
 import pandas as pd
 
 from windows import TimeWindowIterator
 
-PathLike = str | Path
-TableSource = PathLike | pd.DataFrame
+PathLike = Union[str, Path]
+TableSource = Union[PathLike, pd.DataFrame]
 
 InputT = TypeVar("InputT")
 FeatureT = TypeVar("FeatureT")
@@ -139,7 +139,7 @@ class IPFlowDataset(Mapping[str, pd.DataFrame]):
 
         return len(self._ip_addresses)
 
-    def agg(self, *args: Any, **kwargs: Any) -> pd.DataFrame | pd.Series:
+    def agg(self, *args: Any, **kwargs: Any) -> Union[pd.DataFrame, pd.Series]:
         """Aggregate each IP group using pandas ``DataFrameGroupBy.agg``.
 
         Positional and keyword arguments are forwarded unchanged, allowing
@@ -189,7 +189,7 @@ class TimeWindowedIPFlowDataset:
         data: TableSource,
         *,
         timestamp_column: str,
-        window_size: int | str | pd.Timedelta,
+        window_size: Union[int, str, pd.Timedelta],
         src_ip_field: str = "SRC_IP",
         delimiter: str = ",",
     ) -> None:

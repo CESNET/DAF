@@ -38,7 +38,7 @@ uv sync
 
 ### Requirements
 
-- Python 3.10+
+- Python 3.9+
 - `pandas`, `pyyaml`, and `requests`  
 - Annotator modules (in `./annotators` or specified path)  
 
