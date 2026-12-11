@@ -249,6 +249,8 @@ from its own input, which are added to the dataset IPs.
 - If more than one tag is found, no annotation is assigned. If two tags are found and one meets `min_annotation_count` while the other appears only once, conflict is logged as `one_miss`.
 - If `hand_annotator` is present, it overrides other values. Discrepancies are tracked in `hand_miss`.
 - Multi-device detection or NAT is flagged via `multi_device` (`possible_NAT` in the annotation list), with the module and its evidence.
+- Only a conflict of the OS family between annotators flags the IP as a possible NAT. A conflict of the group, class, OS type or OS version just leaves that field empty.
+- Every annotation keeps only the part that is in the taxonomy: an unknown OS type drops the type and version and keeps the family, an unknown class keeps the group. An unknown family or group drops that part.
 - Inside SNI and User-Agent annotators, a tie of the most common values gives no value.
 
 ## Windowing
@@ -437,7 +439,7 @@ After annotation, DAF prints a summary:
     - Number of annotations per module  
     - Tag frequency per annotator  
 - **Special conditions**:  
-    - `multi_device`: IPs with more devices (possible NAT)  
+    - `multi_device`: IPs with more devices, e.g. conflicting OS families (possible NAT)  
     - `hand_miss`: IPs where hand annotator override the result  
     - `one_miss`: Valid label discarded due to one conflicting outlier
 

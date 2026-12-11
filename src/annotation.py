@@ -161,19 +161,24 @@ class Annotation:
         group = _validate_label(group_label, "group")
         _class = _validate_label(_class_label, "class")
 
+        # Keep the part that is in the taxonomy: an unknown type (class) drops only the
+        # type and version (class), an unknown family (group) drops everything.
         tax_checker = self._get_taxonomy()
+        self.os_family = self.os_type = self.os_version = None
         if tax_checker.check_os(os_family, os_type, os_version):
+            self.os_family, self.os_type, self.os_version = os_family, os_type, os_version
+        elif tax_checker.check_os(os_family, None, None):
+            logger.debug(f"OS type not in taxonomy, family kept: {os_family}, {os_type}, {os_version}")
             self.os_family = os_family
-            self.os_type = os_type
-            self.os_version = os_version
         elif os_family:
-            logger.warning(
-                f"OS annotation not set, invalid OS taxonomy: {os_family}, {os_type}, {os_version}"
-            )
+            logger.warning(f"OS annotation not set, invalid OS taxonomy: {os_family}, {os_type}, {os_version}")
 
+        self.group = self._class = None
         if tax_checker.check_device(group, _class):
+            self.group, self._class = group, _class
+        elif tax_checker.check_device(group, None):
+            logger.debug(f"Device class not in taxonomy, group kept: {group}, {_class}")
             self.group = group
-            self._class = _class
         elif group:
             logger.warning(f"Device annotation not set, invalid device taxonomy: {group}, {_class}")
 

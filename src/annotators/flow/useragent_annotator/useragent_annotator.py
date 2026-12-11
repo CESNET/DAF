@@ -210,6 +210,14 @@ class UserAgentClassifier:
         return os_family, os_type
 
     @staticmethod
+    def taxonomy_family(os_name: str) -> str:
+        """Return the taxonomy OS family of one OS name, None if it is not known."""
+
+        os_family, os_type, _ = UserAgentClassifier.separate_os_info(os_name)
+        os_family, _ = UserAgentClassifier.to_taxonomy(os_family, os_type)
+        return os_family if os_family in TAXONOMY_FAMILIES else None
+
+    @staticmethod
     def parse_tags(http_useragents: list, min_annotation_count: int) -> list:
         """Function used to parse tags from HTTP_useragent class.
 
@@ -231,12 +239,14 @@ class UserAgentClassifier:
         t_version = []
         t_hw_type = []
         t_hw_sub_type = []
+        os_tags = []
         nat = []
 
         # Parse tags from http_useragent module
         for agent in http_useragents.values():
             for key, tag in agent.tags.items():
                 if key == "operating_system":
+                    os_tags.append(tag.replace("*", ""))
                     f, t, v = UserAgentClassifier.separate_os_info(tag)
                     t_family.append(f)
                     t_type.append(t)
@@ -254,9 +264,9 @@ class UserAgentClassifier:
         for i in range(len(t_version)):
             t_version[i] = t_version[i].replace("*", "")
 
-        # NAT check
-        if len(set(t_family)) > 1:
-            nat = t_family.copy()
+        # NAT check, only different taxonomy families count
+        if len({UserAgentClassifier.taxonomy_family(tag) for tag in os_tags} - {None}) > 1:
+            nat = os_tags.copy()
 
         if len(t_family) < min_annotation_count:
             return [None, None, None, None, None, nat]
@@ -322,12 +332,10 @@ class UserAgentClassifier:
             os_list[i] = os_list[i].replace("*", "")
 
         # Check for multiple OS in os list
+        # (only different taxonomy families count, e.g. Debian and Linux are one family)
         if len(set(os_list)) > 1:
-            families = []
-            for i in range(len(os_list)):
-                tmp_family, _, _ = UserAgentClassifier.separate_os_info(os_list[i])
-                families.append(tmp_family)
-            if len(set(families)) > 1:
+            families = {UserAgentClassifier.taxonomy_family(name) for name in os_list} - {None}
+            if len(families) > 1:
                 multi_flag.append(list(set(os_list)))
 
         # Select most common OS
@@ -363,7 +371,7 @@ class UserAgentClassifier:
 
         # Group
         if t_hw_type in ["computer", "mobile", "vehicle", "large-screen"]:
-            group = "end_device"
+            group = "end-device"
 
         # Class
         if t_hw_type == "computer":

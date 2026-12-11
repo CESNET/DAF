@@ -136,8 +136,9 @@ class IP:
         ]
 
         # Merge annotations
+        # Only different OS families mean more devices, other conflicts just leave the field empty
         group = self.merge_annotation(
-            [x.group for x in self.annotations.values()], min_annotators_count
+            [x.group for x in self.annotations.values()], min_annotators_count, False
         )
         _class = self.merge_annotation(
             [x._class for x in self.annotations.values()], min_annotators_count, False
@@ -146,7 +147,7 @@ class IP:
             [x.os_family for x in self.annotations.values()], min_annotators_count
         )
         os_type = self.merge_annotation(
-            [x.os_type for x in self.annotations.values()], min_annotators_count
+            [x.os_type for x in self.annotations.values()], min_annotators_count, False
         )
         os_version = self.merge_annotation(
             [x.os_version for x in self.annotations.values()],
