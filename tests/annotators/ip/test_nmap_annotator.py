@@ -255,3 +255,28 @@ def test_failed_nmap_run_is_reported(tmp_path):
     with pytest.raises(RuntimeError, match="scan failed"):
         nmap.NmapScanner(str(script), ["-sT"]).scan(["192.0.2.1"], str(tmp_path / "o.xml"))
 
+
+def fingerprint_host(*types, ports=()):
+    classes = [{"type": t, "vendor": "Linux", "osfamily": "Linux", "accuracy": "96", "cpes": []} for t in types]
+    match = {"name": "Linux 5.X", "accuracy": "96", "classes": classes}
+    return {"os_matches": [match], "os_classes": classes, "ports": list(ports)}
+
+
+def classifier():
+    module = annotator()
+    module.ensure_setup()
+    return module.classifier
+
+
+def test_general_purpose_fingerprint_gives_no_device_group():
+    web = {
+        "port": 80,
+        "state": {"state": "open"},
+        "service": {"name": "http", "product": "Apache httpd", "method": "probed", "conf": "10", "cpes": []},
+    }
+    assert classifier().classify(fingerprint_host("general purpose", "router"))[:3] == (None, None, "linux")
+    assert classifier().classify(fingerprint_host("general purpose", "router", ports=[web]))[0] != "net-device"
+
+
+def test_network_only_fingerprint_gives_net_device():
+    assert classifier().classify(fingerprint_host("router", "switch"))[:3] == ("net-device", None, "linux")

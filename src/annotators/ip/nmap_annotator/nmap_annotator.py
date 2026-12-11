@@ -550,8 +550,16 @@ class NmapHostClassifier:
         fingerprint_matches = self.rule_set.match(os_evidence)
         service_matches = self.rule_set.match(service_evidence)
 
+        # A fingerprint that can also be a general purpose computer says nothing about the
+        # device (e.g. a Linux server matches "general purpose" and "router" classes).
+        os_types = [value for source, value in os_evidence if source == "os_class_type" and value]
+        if any(not self.get_label_values(self.rule_set.match([("os_class_type", t)]), "group") for t in os_types):
+            fingerprint_devices = [m for m in fingerprint_matches if not m["labels"]["group"]]
+        else:
+            fingerprint_devices = fingerprint_matches
+
         # A printer's HTTP service should not turn it into a web server.
-        device_matches = list(fingerprint_matches)
+        device_matches = list(fingerprint_devices)
         service_roles = []
         for match in service_matches:
             if match["source"] == "service_device_type":

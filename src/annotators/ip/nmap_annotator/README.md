@@ -123,3 +123,8 @@ copy. DAF rejects an invalid source, regex, or taxonomy label when the module st
 Generic evidence deliberately produces partial labels. For example, a generic Linux
 fingerprint sets only `os_family=linux`; it does not imply Ubuntu. Likewise, Nmap's
 generic `router` type sets `group=net-device` without claiming it is a core router.
+
+A fingerprint gives a device group only if all its device types agree. Nmap often
+matches a Linux server as `general purpose` and `router` at once: a type without a
+group (e.g. `general purpose`) means the device is unknown, so the fingerprint gives no
+group and only the service roles can give one.
