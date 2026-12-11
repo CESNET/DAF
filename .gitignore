@@ -1,13 +1,11 @@
-src/shodan_api_key.txt
-src/daf_config.yml
+dbs/shodan_api_key.txt
+daf_config.yml
 
 dbs/hand_annotation_rules.csv
 dbs/Keywords.csv
 dbs/browsers_useragents.csv
 dbs/others_useragents.csv
 dbs/full-match.csv
-dbs/sequences.csv
-dbs/subsequences.csv
 
 .vscode/
 .venv/
@@ -23,6 +21,10 @@ dist/
 *.egg-info/
 .eggs/
 
+# Local NAT training.
+src/detectors/nat_detector/data/*.csv
+src/detectors/nat_detector/training/data/*.csv
+
 *.log
 *.tmp
 *.bak
@@ -30,3 +32,5 @@ dist/
 .DS_Store
 
 .ipynb_checkpoints/
+# Reports and outputs of the active Nmap example.
+examples/nmap/active_scan*
