@@ -172,7 +172,12 @@ class ReverseDNS:
         Returns
         -------
         str or None
-            Hostname, or None if it cannot be determined.
+            Hostname, or None if the IP has no name.
+
+        Raises
+        ------
+        OSError
+            If the lookup failed (e.g. DNS timeout).
         """
 
         elapsed = time.time() - self._timestamp
@@ -181,9 +186,12 @@ class ReverseDNS:
         self._timestamp = time.time()
 
         try:
-            return socket.getnameinfo((ip, 0), 0)[0]
-        except socket.gaierror:
-            return None
+            # NI_NAMEREQD: fail instead of returning the IP itself
+            return socket.getnameinfo((ip, 0), socket.NI_NAMEREQD)[0]
+        except socket.gaierror as error:
+            if error.errno == socket.EAI_NONAME:
+                return None
+            raise
 
 
 class HostnameAnnotator(IPAnnotator):
