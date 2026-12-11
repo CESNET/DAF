@@ -1,23 +1,48 @@
-"""Tests of window iteration and window voting."""
+"""Tests of the window configuration."""
 
 import pandas as pd
+import pytest
 
-from windows import TimeWindowIterator, WindowVoting
-
-
-def test_voting():
-    votes = ["linux", "linux", "windows", None]
-
-    assert WindowVoting().vote(votes) == "linux"
-    assert WindowVoting("threshold", 0.7).vote(votes) is None
+from config import ConfigError
+from helpers import daf_config
+from windows import WindowConfig, parse_duration
 
 
-def test_time_windows(tmp_path):
-    start = pd.Timestamp("2026-01-01T10:00:00Z")
-    times = [(start + pd.Timedelta(minutes=minute)).isoformat() for minute in [0, 1, 14, 15, 16, 31, 44, 50]]
-    path = tmp_path / "flows.csv"
-    pd.DataFrame({"TIME_FIRST": times, "SRC_IP": "10.0.0.1"}).to_csv(path, index=False)
+def windowing(**section):
+    config = daf_config()
+    config["daf"]["timestamp_field"] = "TIME_FIRST"
+    config["daf"]["windowing"] = section
+    return config
 
-    windows = list(TimeWindowIterator(path, ",", "TIME_FIRST", "15min", read_chunk_size=2))
 
-    assert [len(window.flows) for window in windows] == [3, 2, 2, 1]
+def test_parse_duration():
+    assert parse_duration("15min") == pd.Timedelta(minutes=15)
+    assert parse_duration(90) == pd.Timedelta(seconds=90)
+    with pytest.raises(ValueError):
+        parse_duration("0s")
+
+
+def test_window_config():
+    assert WindowConfig(windowing(enabled=True, size="1h")).describe() == {"size": "1h"}
+    assert WindowConfig(daf_config()).describe() is None
+
+
+@pytest.mark.parametrize(
+    ("section", "match"),
+    [
+        ({"enabled": True}, "size"),
+        ({"enabled": True, "size": "1h", "type": "rows"}, "only time windows"),
+        ({"enabled": True, "size": "soon"}, "size"),
+    ],
+)
+def test_invalid_window_config(section, match):
+    with pytest.raises(ConfigError, match=match):
+        WindowConfig(windowing(**section))
+
+
+def test_windowing_needs_timestamps():
+    config = daf_config()
+    config["daf"]["windowing"] = {"enabled": True, "size": "1h"}
+
+    with pytest.raises(ConfigError, match="timestamp_field"):
+        WindowConfig(config)

@@ -6,161 +6,96 @@ Copyright: (C) 2026 CESNET, z.s.p.o.
 SPDX-License-Identifier: BSD-3-Clause
 
 File: pipeline.py
-Description: Annotation pipeline of DAF: runs modules, finalizes annotations and exports results.
+Description: Annotation process of DAF: collects evidence, evaluates it and exports results.
 """
 
 import argparse
 import logging
+import time
 import traceback
+from functools import reduce
 from threading import Thread
-from typing import Optional
+from typing import List, Optional
 
 import pandas as pd
 
 from config import Configurable, Requirement
-from core import Detector, IPSource
-from dataset import FlowDataset
-from ip import IPCollection, IPDataFile
+from core import IPSource
 from ip_ranges import IPSelector
 from output import AnnotationListExporter, DatasetAnnotator, OutputPaths
+from state import DAFState, StateError, file_sha256
 from stats import AnnotationStatistics
-from windows import FlowWindow, WindowConfig, WindowResolver, WindowResult
+from windows import ALL_DATA, TIME_COLUMN, Piece, WindowConfig, parse_timestamps, window_key
 
 logger = logging.getLogger("DAF")
 
 
-class ModuleRunner:
-    """Run annotator and detector modules, either in parallel threads or sequentially.
+class IPEvidenceCollector(Thread):
+    """Collection of IP-based evidence, run in the background next to flow collection.
 
     Attributes
     ----------
-    modules : list
-        Initialized :class:`core.DAFModule` instances.
-    threads : bool
-        If True, every module runs in its own thread.
+    jobs : list
+        ``(module, addresses)`` to collect.
+    results : dict
+        Evidence keyed by module name, then by address.
+    errors : list
+        ``(module name, traceback)`` of failed modules.
     """
 
-    def __init__(self, modules: list, threads: bool) -> None:
-        """Initialize the runner.
+    def __init__(self, jobs: list, parallel: bool) -> None:
+        """Prepare the collection, ``parallel`` runs every module in its own thread."""
 
-        Parameters
-        ----------
-        modules : list
-            Initialized :class:`core.DAFModule` instances.
-        threads : bool
-            Run modules in parallel threads.
-        """
+        super().__init__(daemon=True)
+        self.jobs = jobs
+        self.parallel = parallel
+        self.results = {}
+        self.errors = []
 
-        self.modules = modules
-        self.threads = threads
+    def collect(self, module, addresses: List[str]) -> None:
+        """Collect the evidence of one module."""
 
-    def modules_of_kind(self, kind: str) -> list:
-        """Return modules of one kind.
+        try:
+            start = time.time()
+            logger.info(f"  -- {module.name}: collecting {len(addresses)} IPs ...")
+            self.results[module.name] = module.collect(addresses)
+            logger.info(f"  -- {module.name}: collected in {time.time() - start:.0f} s")
+        except Exception:  # pylint: disable=broad-except
+            self.errors.append((module.name, traceback.format_exc()))
 
-        Parameters
-        ----------
-        kind : str
-            ``"ip"`` for IP-based or ``"flow"`` for flow-based modules.
+    def run(self) -> None:
+        """Collect all jobs, in parallel threads if configured."""
 
-        Returns
-        -------
-        list
-            Matching modules.
-        """
-
-        return [module for module in self.modules if module.kind == kind]
-
-    def run(self, ip_addresses: list, flows_by_ip: dict, kind: Optional[str] = None) -> None:
-        """Run modules on the given IP addresses.
-
-        IP-based modules annotate every IP address. Flow-based modules annotate IP
-        addresses present in ``flows_by_ip``, see :meth:`core.FlowAnnotator.select_targets`.
-
-        Parameters
-        ----------
-        ip_addresses : list
-            IP objects to annotate.
-        flows_by_ip : dict
-            Flow DataFrames keyed by source IP address string.
-        kind : str, optional
-            Run only modules of this kind (``"ip"`` or ``"flow"``). All modules by default.
-
-        Modules with ``deferred`` set run after all other modules have finished, so
-        they can use their results, e.g. skip IPs flagged as multi-devices.
-
-        Raises
-        ------
-        RuntimeError
-            If any of the modules failed.
-        """
-
-        errors = []
-
-        def start(module) -> None:
-            """Run one module and collect its exception."""
-
-            try:
-                module.run(ip_addresses, flows_by_ip)
-                logger.info(f"    -- {module.name} finished.")
-            except Exception:  # pylint: disable=broad-except
-                errors.append([module.name, traceback.format_exc()])
-
-        modules = self.modules if kind is None else self.modules_of_kind(kind)
-        if not modules:
+        if not self.parallel:
+            for module, addresses in self.jobs:
+                self.collect(module, addresses)
             return
-
-        logger.info("  -- Starting annotators:")
-        for phase in (
-            [module for module in modules if not module.deferred],
-            [module for module in modules if module.deferred],
-        ):
-            threads = []
-            for module in phase:
-                if self.threads:
-                    logger.info(f"    -- {module.name} started ... ")
-                    thread = Thread(target=start, args=(module,))
-                    threads.append(thread)
-                    thread.start()
-                else:
-                    logger.info(f"    -- {module.name} started (sequential)... ")
-                    start(module)
-
-            for thread in threads:
-                thread.join()
-            if errors:
-                break
-
-        if errors:
-            for name, message in errors:
-                logger.error(f"Module: {name}\n{message}")
-            logger.error("Some modules failed.")
-            logger.error("Exiting annotation process.")
-            raise RuntimeError("Some modules failed. Exiting annotation process.")
-
-        logger.info("  -- all annotators finished")
+        threads = [Thread(target=self.collect, args=job) for job in self.jobs]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
 
 
 class DAFRunner(Configurable):
-    """Annotation process of one DAF execution.
+    """One DAF run.
+
+    1. Load the state (``--reannotation``) or start a new one.
+    2. Collect IP-based evidence (first run, ``--ip-annotators``, ``--ip-only``) in the
+       background, and flow evidence from the dataset.
+    3. Evaluate every IP of the state with the current configuration.
+    4. Write the annotation list, the annotated dataset and the state.
 
     Attributes
     ----------
-    arg : argparse.Namespace
-        Command-line arguments.
-    config : dict
-        DAF configuration.
     modules : list
-        Initialized annotator and detector modules.
-    module_runner : ModuleRunner
-        Runner executing the modules.
-    selector : IPSelector
-        Selection of the dataset IPs.
-    paths : OutputPaths
-        Names of the output files.
-    exporter : AnnotationListExporter
-        Writer of the IP annotation list.
-    statistics : AnnotationStatistics
-        Summary of the annotation.
+        Enabled modules.
+    windowing : WindowConfig
+        Time windows of the flow evidence.
+    ip_only : bool
+        Only collect IP-based evidence and save the state.
+    collect_ip : bool
+        Whether IP-based modules collect evidence for IPs without it.
     """
 
     REQUIREMENTS = (
@@ -168,30 +103,26 @@ class DAFRunner(Configurable):
         Requirement("min_annotators_count", int, minimum=0),
         Requirement("threads", bool),
         Requirement("data_export", bool),
+        Requirement("src_ip_field", str),
+        Requirement("timestamp_field", str, default=None),
     )
 
     def __init__(self, arg: argparse.Namespace, config: dict, modules: list) -> None:
-        """Check the configuration and initialize the process.
-
-        Parameters
-        ----------
-        arg : argparse.Namespace
-            Command-line arguments.
-        config : dict
-            DAF configuration.
-        modules : list
-            Initialized annotator and detector modules.
-        """
+        """Check the configuration and initialize the run."""
 
         self.arg = arg
         self.config = config
         self.daf_config = self.check_config(config["daf"], "daf")
         self.modules = modules
-        self.module_runner = ModuleRunner(modules, self.daf_config["threads"])
+        self.ip_modules = [module for module in modules if module.kind == "ip"]
+        self.flow_modules = [module for module in modules if module.kind == "flow"]
+        self.windowing = WindowConfig(config)
         self.selector = IPSelector(config)
         self.paths = OutputPaths(arg)
         self.exporter = AnnotationListExporter(config, arg.d)
         self.statistics = AnnotationStatistics(config)
+        self.ip_only = bool(getattr(arg, "ip_only", False))
+        self.collect_ip = arg.reannotation is None or self.ip_only or bool(getattr(arg, "ip_annotators", False))
 
     @property
     def src_ip_field(self) -> str:
@@ -199,401 +130,276 @@ class DAFRunner(Configurable):
 
         return self.daf_config["src_ip_field"]
 
-    def run(self) -> None:
-        """Start the annotation or the reannotation, depending on the arguments."""
-
-        if self.arg.reannotation is None:
-            self.process_dataset()
-        else:
-            self.process_reannotation()
-
-    def collect_source_ips(self) -> list:
-        """Collect IP addresses provided by :class:`core.IPSource` modules.
-
-        When no dataset is given, the name of the first source names the output files.
-
-        Returns
-        -------
-        list
-            New IP objects of all sources, without duplicates.
-        """
-
-        source_ips = IPCollection()
-        for module in self.modules:
-            if not isinstance(module, IPSource):
-                continue
-            source, ip_addresses = module.provide_ips()
-            logger.info(f"  -- {module.name} provided {len(ip_addresses)} IPs from {source}")
-            if self.paths.output_source is None:
-                self.paths.output_source = source
-            source_ips.extend(ip_addresses)
-        return source_ips.to_list()
-
-    def load_dataset(self) -> FlowDataset:
-        """Load the complete dataset to memory.
-
-        Returns
-        -------
-        FlowDataset
-            Loaded flows.
-        """
-
-        return FlowDataset.read_csv(self.arg.dataset, self.arg.d, self.src_ip_field)
-
-    def finalize(self, ip_addresses: list) -> None:
-        """Merge module annotations into the final annotation of each IP.
-
-        Parameters
-        ----------
-        ip_addresses : list
-            Annotated IP objects.
-        """
-
-        logger.info("  -- finalize annotation of IPs ... ")
-        logger.info(f"    -- minimum annotators count: {self.daf_config['min_annotators_count']}")
-        logger.info(f"    -- minimum annotation count: {self.daf_config['min_annotation_count']}")
-        for ip in ip_addresses:
-            ip.perform_annotation(self.daf_config["min_annotators_count"])
-        logger.info("  -- finalize annotation of IPs ... DONE")
-
-    def annotate(self, ip_addresses: list, flows_by_ip: dict) -> None:
-        """Run all modules and finalize the annotation of the given IPs.
-
-        Parameters
-        ----------
-        ip_addresses : list
-            IP objects to annotate.
-        flows_by_ip : dict
-            Flow DataFrames keyed by source IP address string.
-        """
-
-        self.module_runner.run(ip_addresses, flows_by_ip)
-        self.finalize(ip_addresses)
-
-    def export_ip_data(self, ip_addresses: list) -> None:
-        """Save the complete IP state as JSON.
-
-        Parameters
-        ----------
-        ip_addresses : list
-            Annotated IP objects.
-        """
-
-        IPDataFile(self.paths.ip_data).save(ip_addresses)
-
-    def process_dataset(self) -> None:
-        """Annotate the whole dataset in memory and export the results."""
-
-        logger.info("Process annotation in memory:")
-        dataset = None
-        dataset_ips = []
-        if self.arg.dataset is not None:
-            dataset = self.load_dataset()
-            logger.info("  -- getting IP addresses for annotation from dataset ... ")
-            dataset_ips = self.selector.select(dataset.flows)
-
-        ip_addresses = IPCollection(dataset_ips, self.collect_source_ips()).to_list()
-        if not ip_addresses:
-            raise ValueError("No IP addresses found in the configured inputs")
-        self.annotate(ip_addresses, dataset.flows_by_ip() if dataset is not None else {})
-
-        self.exporter.write(ip_addresses, self.paths.annotation_list)
-        flows = None
-        if dataset is not None:
-            flows = DatasetAnnotator(ip_addresses, self.src_ip_field).write(
-                dataset.flows, self.paths.annotated_dataset
-            )
-        if self.daf_config["data_export"]:
-            self.export_ip_data(ip_addresses)
-        self.statistics.log(ip_addresses, flows)
-
-    def process_reannotation(self) -> None:
-        """Reuse saved IP state and annotate only IPs not present in it.
-
-        IPs of the dataset (if given) and of the IP sources are compared with the saved
-        state and modules are started only for unseen IPs. Saved IPs keep their evidence
-        and annotations.
-        """
-
-        logger.info("Process reannotation:")
-        logger.info(f"  -- loading raw annotation information from {self.arg.reannotation} ... ")
-        ip_addresses = IPCollection(IPDataFile(self.arg.reannotation).load())
-
-        dataset = None
-        dataset_ips = []
-        if self.arg.dataset is not None:
-            dataset = self.load_dataset()
-            logger.info("  -- getting IP addresses for annotation from dataset ... ")
-            dataset_ips = self.selector.select(dataset.flows)
-
-        new_ips = [
-            ip
-            for ip in IPCollection(dataset_ips, self.collect_source_ips())
-            if ip not in ip_addresses
-        ]
-
-        if new_ips:
-            logger.info("  -- starting additional annotation processes for unseen IPs ... ")
-            new_keys = {str(ip.ip_addr) for ip in new_ips}
-            flows_by_ip = dataset.flows_by_ip(new_keys) if dataset is not None else {}
-            self.module_runner.run(new_ips, flows_by_ip)
-
-        ip_addresses = ip_addresses.to_list() + new_ips
-        self.finalize(ip_addresses)
-
-        self.exporter.write(ip_addresses, self.paths.annotation_list)
-        flows = None
-        if dataset is not None:
-            flows = DatasetAnnotator(ip_addresses, self.src_ip_field).write(
-                dataset.flows, self.paths.annotated_dataset
-            )
-
-        if self.daf_config["data_export"] and new_ips:
-            self.export_ip_data(ip_addresses)
-        self.statistics.log(ip_addresses, flows)
-
-
-class WindowedDAFRunner(DAFRunner):
-    """Annotation process splitting the dataset into time or row windows.
-
-    Flow-based modules run in every window and their annotations are combined across
-    windows by voting, see :class:`windows.WindowResolver`. IP-based modules run only
-    once for every IP address, after all windows are processed. The final annotation is
-    then merged from both, exactly as in the processing without windows.
-
-    Once an IP is flagged as a multi-device in a window, it is not processed in any
-    later window; the flag is kept in its final result.
-
-    Attributes
-    ----------
-    window_config : WindowConfig
-        Configuration of the windows.
-    resolver : WindowResolver
-        Combination of the window results.
-    """
-
-    def __init__(self, arg: argparse.Namespace, config: dict, modules: list) -> None:
-        """Check the configuration and initialize the process.
-
-        Parameters
-        ----------
-        arg : argparse.Namespace
-            Command-line arguments.
-        config : dict
-            DAF configuration.
-        modules : list
-            Initialized annotator and detector modules.
-        """
-
-        super().__init__(arg, config, modules)
-        self.window_config = WindowConfig(config)
-        self.resolver = WindowResolver(self.window_config.voting())
-
     @property
-    def detector_names(self) -> list:
-        """Return names of the enabled detectors, whose results are kept per window."""
+    def needs_time(self) -> bool:
+        """Return whether the flows need parsed timestamps."""
 
-        return [module.name for module in self.modules if isinstance(module, Detector)]
+        if self.ip_only:
+            return False
+        return self.windowing.enabled or any(module.needs_time for module in self.flow_modules)
 
-    def windows(self):
-        """Return the iterator over the windows of the dataset."""
+    def run(self) -> None:
+        """Run DAF."""
 
-        return self.window_config.windows(self.arg.dataset, self.arg.d)
+        state = self.load_state()
 
-    def process_window(self, window: FlowWindow, flagged: dict) -> Optional[WindowResult]:
-        """Run flow-based modules on one window.
+        flows = None
+        dataset_hash = None
+        if self.arg.dataset is not None:
+            if not self.ip_only:
+                dataset_hash = self.check_dataset(state)
+            flows = self.load_flows()
+            addresses = [str(ip.ip_addr) for ip in self.selector.select(flows)]
+            logger.info(f"  -- {len(addresses)} IPs in the dataset, {state.add_ips(addresses)} new")
 
-        IPs in ``flagged`` are skipped and their source flows are dropped. IPs flagged
-        as multi-devices in this window are added to ``flagged``.
+        collection = self.start_ip_collection(state)
 
-        Parameters
-        ----------
-        window : FlowWindow
-            Window to process.
-        flagged : dict
-            Multi-device IP address strings mapped to the index of the window that
-            flagged them. Updated in place.
+        if flows is not None and not self.ip_only:
+            self.collect_flows(state, flows)
+            state.add_dataset(dataset_hash, self.arg.dataset)
+        del flows
 
-        Returns
-        -------
-        WindowResult or None
-            Result of the window, or None if it contains no IP to annotate.
-        """
+        if collection is not None:
+            self.finish_ip_collection(state, collection)
+        self.report_missing_evidence(state)
 
-        flows = window.flows
-        if flagged:
-            flows = flows[~flows[self.src_ip_field].astype(str).isin(flagged.keys())]
+        if self.ip_only:
+            state.save(self.paths.state)
+            return
 
-        ip_addresses = [ip for ip in self.selector.select(flows) if str(ip.ip_addr) not in flagged]
-        if not ip_addresses:
-            return None
+        self.evaluate(state)
+        self.export(state)
 
-        logger.info(
-            f"  -- processing window {window.metadata.index} "
-            f"({len(ip_addresses)} IPs, {len(flagged)} multi-device IPs skipped) ..."
-        )
-        self.module_runner.run(
-            ip_addresses, FlowDataset(flows, self.src_ip_field).flows_by_ip(), kind="flow"
-        )
-
-        for ip in ip_addresses:
-            if ip.multi_device:
-                flagged[str(ip.ip_addr)] = window.metadata.index
-                logger.info(f"    -- {ip.ip_addr} flagged as multi-device, skipped in next windows")
-
-        return WindowResult.from_ips(window.metadata, ip_addresses, self.detector_names)
-
-    def export(self, ip_addresses: list) -> None:
-        """Export the IP annotation list, the annotated dataset, IP data and statistics.
-
-        Parameters
-        ----------
-        ip_addresses : list
-            Annotated IP objects.
-        """
-
-        self.exporter.write(ip_addresses, self.paths.annotation_list)
-        chunk_size = self.window_config.size if self.window_config.type == "rows" else 100_000
-        flow_stats = DatasetAnnotator(ip_addresses, self.src_ip_field).write_chunks(
-            self.arg.dataset, self.arg.d, self.paths.annotated_dataset, chunk_size=chunk_size
-        )
-        if self.daf_config["data_export"]:
-            self.export_ip_data(ip_addresses)
-        self.statistics.log(ip_addresses, flow_stats=flow_stats)
-
-    def process_dataset(self) -> None:
-        """Annotate the dataset window by window and export the results."""
-
-        logger.info("Process annotation in windows:")
-        flagged = {}
-        results = []
-        for window in self.windows():
-            result = self.process_window(window, flagged)
-            if result is not None:
-                results.append(result)
-
-        ip_addresses = IPCollection(self.resolver.resolve(results), self.collect_source_ips()).to_list()
-        logger.info("  -- running IP-based annotators once for all IPs ... ")
-        self.module_runner.run(ip_addresses, {}, kind="ip")
-        self.finalize(ip_addresses)
-        self.export(ip_addresses)
-
-    def unseen_rows(self, window: FlowWindow, saved_observations: set) -> pd.Series:
-        """Return the rows of a window whose IP and window were not saved yet.
-
-        Parameters
-        ----------
-        window : FlowWindow
-            Window of the dataset.
-        saved_observations : set
-            Saved ``(ip_address, window_start)`` pairs.
-
-        Returns
-        -------
-        pd.Series
-            Boolean mask of the unseen rows.
-        """
-
-        ip_fields = [self.src_ip_field]
-        if self.selector.dst_ip_field is not None:
-            ip_fields.append(self.selector.dst_ip_field)
-
-        unseen = pd.Series(False, index=window.flows.index)
-        for ip_field in ip_fields:
-            unseen |= pd.Series(
-                [
-                    (str(ip_address), window.metadata.start) not in saved_observations
-                    for ip_address in window.flows[ip_field]
-                ],
-                index=window.flows.index,
-            )
-        return unseen
-
-    def process_reannotation(self) -> None:
-        """Append unseen timestamped observations and recalculate window results.
-
-        Only flows of IP and window combinations missing in the saved state are
-        processed. IPs flagged as multi-devices in the saved state stay skipped. IP-based
-        modules run only for IPs missing in the saved state.
+    def load_state(self) -> DAFState:
+        """Load the state of ``--reannotation`` or create a new one.
 
         Raises
         ------
-        ValueError
-            If windows are not time windows, the dataset is missing or the saved state
-            was not produced by time windowing.
+        StateError
+            If the state was created with a different windowing.
         """
 
-        if self.window_config.type != "time":
-            raise ValueError("DAF:: windowed reannotation requires time windows")
-        if self.arg.dataset is None:
-            raise ValueError("DAF:: windowed reannotation requires a dataset")
+        windowing = self.windowing.describe()
+        if self.arg.reannotation is None:
+            return DAFState(windowing)
 
-        logger.info("Process reannotation in windows:")
-        previous_ips = IPDataFile(self.arg.reannotation).load()
-        # IPs added only by IP sources (e.g. Nmap) have no window history, so at least one
-        # IP with window history is enough to recognize data produced by time windowing.
-        if not any(ip.window_results for ip in previous_ips):
-            raise ValueError("DAF:: windowed reannotation requires data produced by time windowing")
-
-        saved_results, _ = self.resolver.extend(previous_ips, [], window_size=self.window_config.size)
-        saved_observations = set()
-        flagged = {}
-        for result in saved_results:
-            for observation in result.observations:
-                saved_observations.add((observation.ip_address, result.metadata.start))
-                if observation.multi_device:
-                    flagged.setdefault(observation.ip_address, result.metadata.index)
-
-        new_results = []
-        for window in self.windows():
-            unseen = self.unseen_rows(window, saved_observations)
-            if not unseen.any():
-                continue
-            result = self.process_window(FlowWindow(window.metadata, window.flows[unseen].copy()), flagged)
-            if result is not None:
-                new_results.append(result)
-
-        merged_results, appended_ips = self.resolver.extend(
-            previous_ips, new_results, window_size=self.window_config.size
-        )
-        if appended_ips:
-            ip_addresses = self.resolver.resolve(merged_results)
-            previous_by_ip = {str(ip.ip_addr): ip for ip in previous_ips}
-            unseen_ips = []
-            for ip in ip_addresses:
-                previous = previous_by_ip.get(str(ip.ip_addr))
-                if previous is None:
-                    unseen_ips.append(ip)
-                    continue
-                # Keep annotations of IP-based modules from the saved state.
-                for name, annotation in previous.annotations.items():
-                    if name not in ip.annotations:
-                        ip.add_annotation(name, annotation)
-                ip.data = {**previous.data, **ip.data}
-            # Keep saved IPs without window history (from IP sources) unchanged.
-            resolved = {str(ip.ip_addr) for ip in ip_addresses}
-            ip_addresses += [
-                ip
-                for ip in previous_ips
-                if not ip.window_results and str(ip.ip_addr) not in resolved
-            ]
+        logger.info(f"Loading state from {self.arg.reannotation} ...")
+        state = DAFState.load(self.arg.reannotation)
+        if state.datasets or state.windows:
+            state.check_windowing(windowing)
         else:
-            ip_addresses = list(previous_ips)
-            unseen_ips = []
+            state.windowing = windowing
+        logger.info(f"  -- {len(state.ips)} IPs, {len(state.datasets)} datasets")
+        return state
 
-        # IPs of IP sources that were not seen in any window
-        collection = IPCollection(ip_addresses)
-        for ip in self.collect_source_ips():
-            if collection.add(ip):
-                unseen_ips.append(ip)
-        ip_addresses = collection.to_list()
+    def check_dataset(self, state: DAFState) -> str:
+        """Return the hash of the dataset, refuse a dataset that was already processed.
 
-        if unseen_ips:
-            logger.info("  -- running IP-based annotators for unseen IPs ... ")
-            self.module_runner.run(unseen_ips, {}, kind="ip")
+        Raises
+        ------
+        StateError
+            If the dataset hash is in the state.
+        """
 
-        self.finalize(ip_addresses)
-        self.export(ip_addresses)
+        logger.info("Computing the dataset hash ...")
+        digest = file_sha256(self.arg.dataset)
+        if state.has_dataset(digest):
+            raise StateError(
+                f"Dataset {self.arg.dataset} was already processed (sha256 {digest}). "
+                "Delete its entry from 'datasets' in the state file to process it again."
+            )
+        return digest
+
+    def load_flows(self) -> pd.DataFrame:
+        """Load the columns the run needs.
+
+        Raises
+        ------
+        KeyError
+            If a needed column is missing.
+        """
+
+        header = list(pd.read_csv(self.arg.dataset, delimiter=self.arg.d, nrows=0).columns)
+        ip_columns = [self.src_ip_field]
+        if self.selector.dst_ip_field is not None:
+            ip_columns.append(self.selector.dst_ip_field)
+        columns = list(ip_columns)
+        if not self.ip_only:
+            for module in self.flow_modules:
+                columns += module.columns(header)
+        timestamp_field = self.daf_config["timestamp_field"]
+        if self.needs_time:
+            columns.append(timestamp_field)
+        columns = list(dict.fromkeys(columns))
+        missing = [column for column in columns if column not in header]
+        if missing:
+            raise KeyError(f"DAF:: columns not found in the dataset: {', '.join(missing)}")
+
+        logger.info(f"Loading {len(columns)} columns of {self.arg.dataset} ...")
+        flows = pd.read_csv(
+            self.arg.dataset,
+            delimiter=self.arg.d,
+            usecols=columns,
+            dtype={column: str for column in ip_columns},
+            low_memory=False,
+        )
+        if self.needs_time:
+            flows[TIME_COLUMN] = parse_timestamps(flows[timestamp_field], timestamp_field)
+        logger.info(f"  -- {len(flows)} flows loaded")
+        return flows
+
+    def start_ip_collection(self, state: DAFState) -> Optional[IPEvidenceCollector]:
+        """Start collecting IP-based evidence of IPs that have none, if allowed."""
+
+        if not self.collect_ip:
+            return None
+        for module in self.ip_modules:
+            if module.collects and isinstance(module, IPSource):
+                source, addresses = module.provide_ips()
+                logger.info(f"  -- {module.name} provided {len(addresses)} IPs from {source}")
+                state.add_ips(addresses)
+                if self.paths.output_source is None:
+                    self.paths.output_source = source
+
+        jobs = []
+        for module in self.ip_modules:
+            if not module.collects:
+                continue
+            module.ensure_setup()
+            addresses = [str(ip.ip_addr) for ip in state.ips if module.name not in ip.evidence]
+            if addresses:
+                jobs.append((module, addresses))
+        if not jobs:
+            return None
+        collection = IPEvidenceCollector(jobs, self.daf_config["threads"])
+        if self.daf_config["threads"]:
+            collection.start()
+        else:
+            collection.run()
+        return collection
+
+    @staticmethod
+    def finish_ip_collection(state: DAFState, collection: IPEvidenceCollector) -> None:
+        """Wait for the IP-based collection and store its evidence.
+
+        Raises
+        ------
+        RuntimeError
+            If a module failed.
+        """
+
+        if collection.is_alive():
+            logger.info("Waiting for IP-based annotators ...")
+        if collection.ident is not None:
+            collection.join()
+        for name, message in collection.errors:
+            logger.error(f"Module: {name}\n{message}")
+        if collection.errors:
+            raise RuntimeError("Some modules failed. Exiting annotation process.")
+
+        for module, addresses in collection.jobs:
+            results = collection.results.get(module.name, {})
+            for address, evidence in results.items():
+                ip = state.ips.get(address)
+                if ip is not None:
+                    ip.evidence[module.name] = evidence
+            failed = len(addresses) - len(results)
+            if failed:
+                logger.warning(f"  -- {module.name}: {failed} IPs without data, try again with --ip-annotators")
+
+    def report_missing_evidence(self, state: DAFState) -> None:
+        """Warn about IPs that have no IP-based evidence."""
+
+        if self.collect_ip:
+            return
+        for module in self.ip_modules:
+            if not module.collects:
+                continue
+            missing = sum(1 for ip in state.ips if module.name not in ip.evidence)
+            if missing:
+                logger.warning(
+                    f"  -- {module.name}: {missing} of {len(state.ips)} IPs have no data, "
+                    "use --ip-annotators to collect it"
+                )
+
+    def collect_flows(self, state: DAFState, flows: pd.DataFrame) -> None:
+        """Collect flow evidence of the dataset, per window if windowing is enabled."""
+
+        for module in self.flow_modules:
+            module.ensure_setup()
+        timed = TIME_COLUMN in flows.columns and not flows.empty
+        first = flows[TIME_COLUMN].min() if timed else None
+        last = flows[TIME_COLUMN].max() if timed else None
+
+        if not self.windowing.enabled:
+            piece = Piece(first, last) if timed else None
+            self.collect_piece(state, flows, ALL_DATA, piece)
+            return
+
+        duration = self.windowing.duration
+        new_windows = []
+        skipped = []
+        for start, part in flows.groupby(flows[TIME_COLUMN].dt.floor(duration), sort=True):
+            key = window_key(start)
+            if key in state.windows:
+                skipped.append(key)
+                continue
+            logger.info(f"  -- window {key} ({len(part)} flows)")
+            self.collect_piece(state, part, key, Piece(max(start, first), min(start + duration, last)))
+            new_windows.append(key)
+        state.add_windows(new_windows)
+        if skipped:
+            logger.warning(f"  -- {len(skipped)} windows already in the state were skipped: {', '.join(skipped)}")
+
+    def collect_piece(self, state: DAFState, flows: pd.DataFrame, key: str, piece: Optional[Piece]) -> None:
+        """Collect evidence of all flow modules from one window (or the whole dataset)."""
+
+        for module in self.flow_modules:
+            start = time.time()
+            results = module.collect(flows, piece)
+            stored = 0
+            for address, evidence in results.items():
+                ip = state.ips.get(address)
+                if ip is None:  # outside of the annotated IP ranges
+                    continue
+                slot = ip.evidence.setdefault(module.name, {})
+                slot[key] = module.merge(slot[key], evidence) if key in slot else evidence
+                stored += 1
+            logger.info(f"    -- {module.name}: {stored} IPs ({time.time() - start:.1f} s)")
+
+    def module_evidence(self, ip, module):
+        """Return the evidence of a module for one IP, flow evidence merged over windows."""
+
+        evidence = ip.evidence.get(module.name)
+        if module.kind == "flow" and evidence:
+            return reduce(module.merge, evidence.values())
+        return evidence
+
+    def evaluate(self, state: DAFState) -> None:
+        """Evaluate the evidence of every IP with the current configuration."""
+
+        logger.info("Evaluating ...")
+        for module in self.modules:
+            module.ensure_setup()
+        for ip in state.ips:
+            ip.reset_results()
+            for module in self.modules:
+                module.evaluate(ip, self.module_evidence(ip, module))
+            ip.perform_annotation(self.daf_config["min_annotators_count"])
+
+    def export(self, state: DAFState) -> None:
+        """Write the annotation list, the annotated dataset, the state and the statistics."""
+
+        ip_addresses = state.ips.to_list()
+        self.exporter.write(ip_addresses, self.paths.annotation_list)
+        flow_stats = None
+        if self.arg.dataset is not None:
+            flow_stats = DatasetAnnotator(ip_addresses, self.src_ip_field).write_chunks(
+                self.arg.dataset, self.arg.d, self.paths.annotated_dataset
+            )
+        if self.daf_config["data_export"]:
+            state.save(self.paths.state)
+        self.statistics.log(ip_addresses, flow_stats=flow_stats)
 
 
-__all__ = ["DAFRunner", "ModuleRunner", "WindowedDAFRunner"]
+__all__ = ["DAFRunner"]

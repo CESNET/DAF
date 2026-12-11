@@ -16,7 +16,7 @@ from typing import Any, Generic, TypeVar, Union
 
 import pandas as pd
 
-from windows import TimeWindowIterator
+from windows import assign_time_buckets, parse_duration
 
 PathLike = Union[str, Path]
 TableSource = Union[PathLike, pd.DataFrame]
@@ -210,9 +210,9 @@ class TimeWindowedIPFlowDataset:
         """
         self.flows = _read_table(data, delimiter)
         self.timestamp_column = timestamp_column
-        self.window_size = TimeWindowIterator.parse_duration(window_size)
+        self.window_size = parse_duration(window_size)
         self.src_ip_field = src_ip_field
-        timestamps, time_buckets = TimeWindowIterator.assign_time_buckets(
+        timestamps, time_buckets = assign_time_buckets(
             self.flows,
             timestamp_field=timestamp_column,
             size=self.window_size,

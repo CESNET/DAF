@@ -68,18 +68,21 @@ class ModuleLoader(Configurable):
                 self.check_config(section, name, "MODULE_REQUIREMENTS")
 
     @staticmethod
-    def import_file(path: Path) -> ModuleType:
+    def import_file(path: Path, root: Path) -> ModuleType:
         """Import a module file and register it in ``sys.modules``.
 
-        The module name is derived from the path relative to the working directory, e.g.
-        ``./annotators/flow/sni_annotator/sni_annotator.py`` is imported as
-        ``annotators.flow.sni_annotator.sni_annotator``. Registering the module allows relative
-        imports inside module packages and unpickling of objects defined in the module.
+        The module name is the path relative to ``root``, e.g.
+        ``<root>/annotators/flow/sni_annotator/sni_annotator.py`` is imported as
+        ``annotators.flow.sni_annotator.sni_annotator``. ``root`` is added to ``sys.path``,
+        so relative imports inside module packages and unpickling of objects defined in
+        the module work. Paths may be relative or absolute.
 
         Parameters
         ----------
         path : pathlib.Path
             Path to the Python file.
+        root : pathlib.Path
+            Folder the module name is derived from.
 
         Returns
         -------
@@ -87,9 +90,12 @@ class ModuleLoader(Configurable):
             Imported module.
         """
 
-        module_name = ".".join(path.with_suffix("").parts)
+        path, root = path.resolve(), root.resolve()
+        module_name = ".".join(path.relative_to(root).with_suffix("").parts)
         if module_name in sys.modules:
             return sys.modules[module_name]
+        if str(root) not in sys.path:
+            sys.path.append(str(root))
 
         spec = importlib.util.spec_from_file_location(module_name, path)
         module = importlib.util.module_from_spec(spec)
@@ -129,7 +135,7 @@ class ModuleLoader(Configurable):
                 return obj
         return None
 
-    def create(self, name: str, path: Path) -> DAFModule:
+    def create(self, name: str, path: Path, root: Path) -> DAFModule:
         """Import a module file and create the module instance.
 
         Parameters
@@ -138,6 +144,8 @@ class ModuleLoader(Configurable):
             Name of the configuration section of the module.
         path : pathlib.Path
             Path to the module file.
+        root : pathlib.Path
+            Folder the module name is derived from, see :meth:`import_file`.
 
         Returns
         -------
@@ -150,7 +158,7 @@ class ModuleLoader(Configurable):
             If the file does not define the module class.
         """
 
-        module_class = self.find_class(self.import_file(path), name)
+        module_class = self.find_class(self.import_file(path, root), name)
         if module_class is None:
             logger.error(f"DAF:: Module file {path} does not define module {name}")
             raise ValueError(f"DAF:: Module file {path} does not define module {name}")
@@ -189,18 +197,19 @@ class ModuleLoader(Configurable):
             and (file.name.endswith("annotator.py") or file.name.endswith("detector.py"))
         ]
 
-    def discover(self) -> List[Tuple[str, Path]]:
+    def discover(self) -> List[Tuple[str, Path, Path]]:
         """Find the files of the enabled modules.
 
         Returns
         -------
         list
-            ``(name, path)`` of every enabled module that was found.
+            ``(name, path, root)`` of every enabled module that was found.
         """
 
         found = []
         discovered = set()
         for directory in (self.config["daf"]["annotators_path"], self.config["daf"]["detectors_path"]):
+            root = Path(directory).resolve().parent
             for file in self.module_files(Path(directory)):
                 name = file.name.split(".")[0]
                 if name not in self.config:
@@ -210,7 +219,7 @@ class ModuleLoader(Configurable):
                     continue
                 discovered.add(name)
                 if self.config[name]["enabled"] is True:
-                    found.append((name, file))
+                    found.append((name, file, root))
 
         # Modules not found in the module directories are loaded from their path
         for name, section in self.config.items():
@@ -224,7 +233,9 @@ class ModuleLoader(Configurable):
             if not Path(section["path"]).is_file():
                 logger.warning(f"DAF:: Unable to locate annotator={name} at path={section['path']}")
                 continue
-            found.append((name, Path(section["path"])))
+            # named <module folder>.<file>, so relative imports in the folder work
+            path = Path(section["path"]).resolve()
+            found.append((name, path, path.parent.parent))
         return found
 
     def load(self) -> List[DAFModule]:
@@ -236,7 +247,7 @@ class ModuleLoader(Configurable):
             Initialized :class:`core.DAFModule` instances.
         """
 
-        return [self.create(name, path) for name, path in self.discover()]
+        return [self.create(name, path, root) for name, path, root in self.discover()]
 
 
 __all__ = ["ModuleLoader"]

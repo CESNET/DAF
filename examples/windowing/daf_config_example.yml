@@ -13,13 +13,10 @@ daf:
   export_full_annotation: True
   threads: True
   data_export: True
+  timestamp_field: "TIME_FIRST"
   windowing:
     enabled: True
-    type: time
-    size: 15min
-    timestamp_field: "TIME_FIRST"
-    consensus: majority   # majority (> 1/2 of the votes) or threshold
-    threshold: 0.5        # minimal share of the votes for consensus: threshold
+    size: 1h              # evidence is stored per window, windows in the state are not processed again
 
 nat_detector:
   enabled: True

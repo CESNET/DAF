@@ -17,8 +17,7 @@ from pathlib import Path
 import pandas as pd
 
 from config import Requirement
-from core import FlowAnnotator
-from dataset import FlowDataset
+from core import FlowAnnotator, ordered_union
 from ip import Annotation
 
 logger = logging.getLogger("SNI Annotator")
@@ -156,82 +155,45 @@ class SNIAnnotator(FlowAnnotator):
 
     @staticmethod
     def most_common(lst: list) -> str:
-        """Function used to get most common element from list.
+        """Return the most common element, None for an empty list or a tie."""
 
-        Parameters
-        ----------
-        lst : list
-            List of elements to get most common from.
-
-        Returns
-        -------
-        str
-            Most common element from list.
-        """
-
-        if len(lst) == 0:
+        counter = Counter(lst).most_common(2)
+        if not counter or (len(counter) == 2 and counter[0][1] == counter[1][1]):
             return None
-        counter = Counter(lst).most_common()
-
         return counter[0][0]
 
     @staticmethod
-    def server_names(ip_data: pd.DataFrame, host_field: str, uri_field) -> list:
-        """Function used to get [host,uri] pairs from flows of one IP address.
+    def field_label(host: str) -> str:
+        """Return the label of a host field, e.g. ``TLS_SNI`` for ``string TLS_SNI``."""
 
-        Parameters
-        ----------
-        ip_data : pd.DataFrame
-            Flows of the IP address.
-        host_field : str
-            Field in DataFrame with hostnames.
-        uri_field : str
-            Field in DataFrame with URIs.
+        return host.split(" ")[-1]
 
-        Returns
-        -------
-        list
-            List of [host,uri] pairs for given IP address.
-        """
+    def annotation_names(self) -> list:
+        """Return one annotation name per configured field."""
 
-        if ip_data is None or len(ip_data) == 0:
-            return None
-
-        if uri_field is not None:
-            snis = (
-                ip_data[ip_data[host_field].notna()][[host_field, uri_field]]
-                .replace({uri_field: {"": None}})
-                .drop_duplicates()
-                .values.tolist()
-            )
-        else:
-            snis = ip_data[host_field].dropna().drop_duplicates().tolist()
-            snis = [[value, None] for value in ip_data[host_field].dropna().drop_duplicates()]
-
-        if len(snis) > 0:
-            return snis
-
-        return None
+        names = []
+        for field in self.config["fields"]:
+            host = field[0] if isinstance(field, list) else field
+            names.append(f"{self.name}_{self.field_label(host)}")
+        return names
 
     @staticmethod
-    def annotation_from_server_names(
-        data: list, sin_database: SNIDatabase, min_annotation_count: int
-    ) -> list:
-        """Function used to get annotation based on TLS SNI.                            ----------------- TODO
+    def annotation_from_server_names(data: list, sin_database: SNIDatabase, min_annotation_count: int) -> list:
+        """Return the annotation of the [host, uri] pairs of one IP.
 
         Parameters
         ----------
-        host_names : list
-            List of HTTP hostnames to get annotation for.
-        annotator : sni_annotator.SNI
-            Annotator used to get annotation.
+        data : list
+            Distinct [host, uri] pairs of the IP.
+        sin_database : SNIDatabase
+            Database of server names.
         min_annotation_count : int
-            Minimal number of annotated samples, needed to assign label.
+            Minimal number of pairs of the most common OS needed for a label.
 
         Returns
         -------
         list
-            List of annotations for given HTTP hostnames.
+            Group, class, OS family, OS type, OS version and the multi-device evidence.
         """
 
         os_family = []
@@ -266,88 +228,34 @@ class SNIAnnotator(FlowAnnotator):
             multi_flag,
         ]
 
-    @staticmethod
-    def fields_from_config(local_config: dict, first_value: pd.DataFrame) -> list:
-        """Function used to get fields from configuration file.
-
-        Parameters
-        ----------
-        local_config : dict
-            Configuration of annotator.
-        first_value : pd.DataFrame
-            DataFrame for first ip, used to check fields.
-
-        Returns
-        -------
-        list
-            _description_
-        """
-
-        fields = []
-        for field in local_config["fields"]:
-            if isinstance(field, list) and len(field) == 2:
-                host, uri = field
-            else:
-                host = field
-                uri = None
-
-            if host not in first_value.columns:
-                logger.error(f"Field {host} not found in dataframe, skipping")
-                continue
-            if uri is not None and uri not in first_value.columns:
-                logger.error(f"Field {uri} not found in dataframe, setting to None")
-                uri = None
-
-            fields.append([host, uri])
-
-        return fields
-
     def setup(self) -> None:
         """Load the SNI database."""
 
         self.sni_db = SNIDatabase(self.config["db_file"])
-        self.fields = []
 
-    def validate_flows(self, flows: pd.DataFrame) -> None:
-        """Select the configured fields present in the flows.
+    def columns(self, header: list) -> list:
+        """Select the configured fields present in the dataset.
 
-        Missing fields are skipped, a missing URI field is replaced by None.
-
-        Parameters
-        ----------
-        flows : pd.DataFrame
-            Flows of one IP address, used as a sample of the dataset schema.
+        Missing host fields are skipped, a missing URI field is replaced by None.
         """
 
-        if len(self.config["fields"]) == 0:
-            logger.error("No fields in configuration file, nothing to annotate")
-            self.fields = []
-            return
-        self.fields = self.fields_from_config(self.config, flows)
+        self.fields = []
+        for field in self.config["fields"]:
+            host, uri = field if isinstance(field, list) and len(field) == 2 else (field, None)
+            if host not in header:
+                logger.error(f"Field {host} not found in the dataset, skipping")
+                continue
+            if uri is not None and uri not in header:
+                logger.error(f"Field {uri} not found in the dataset, setting to None")
+                uri = None
+            self.fields.append([host, uri])
+        if not self.fields:
+            logger.error("None of the configured fields is in the dataset, nothing to annotate")
+        return [column for pair in self.fields for column in pair if column is not None]
 
     @staticmethod
     def server_names_by_ip(flows: pd.DataFrame, src_ip_field: str, host_field: str, uri_field) -> dict:
-        """Collect the distinct [host, uri] pairs of all IP addresses at once.
-
-        The result is the same as :meth:`server_names` applied to the flows of every IP.
-
-        Parameters
-        ----------
-        flows : pd.DataFrame
-            Flows of all IP addresses.
-        src_ip_field : str
-            Name of the source IP column.
-        host_field : str
-            Field with hostnames.
-        uri_field : str or None
-            Field with URIs.
-
-        Returns
-        -------
-        dict
-            Lists of [host, uri] pairs keyed by IP address string. IPs without a
-            hostname are omitted.
-        """
+        """Return the distinct [host, uri] pairs of every source IP."""
 
         columns = [src_ip_field, host_field] + ([uri_field] if uri_field is not None else [])
         pairs = flows.loc[flows[host_field].notna(), columns]
@@ -355,66 +263,39 @@ class SNIAnnotator(FlowAnnotator):
             pairs = pairs.replace({uri_field: {"": None}})
         pairs = pairs.drop_duplicates()
 
-        result = {}
-        keys = pairs[src_ip_field].astype(str).tolist()
         if uri_field is not None:
             rows = pairs[[host_field, uri_field]].values.tolist()
         else:
             rows = [[value, None] for value in pairs[host_field].tolist()]
-        for key, row in zip(keys, rows):
+        result = {}
+        for key, row in zip(pairs[src_ip_field].astype(str).tolist(), rows):
+            if not isinstance(row[1], str):  # missing URIs are read as NaN
+                row[1] = None
             result.setdefault(key, []).append(row)
         return result
 
-    def annotate_all(self, ip_addresses: list, flows_by_ip) -> None:
-        """Annotate all IP addresses, collecting the server names of all flows at once.
+    def collect(self, flows: pd.DataFrame, piece=None) -> dict:
+        """Collect the distinct [host, uri] pairs of every IP, per field."""
 
-        Parameters
-        ----------
-        ip_addresses : list
-            Target IP objects.
-        flows_by_ip : Mapping
-            Flows keyed by source IP address string.
-        """
-
-        dataset = FlowDataset.coerce(flows_by_ip, self.daf_config["src_ip_field"])
-        names = {
-            (host, uri): self.server_names_by_ip(dataset.flows, dataset.src_ip_field, host, uri)
-            for host, uri in self.fields
-        }
-        for ip in ip_addresses:
-            key = str(ip.ip_addr)
-            for host, uri in self.fields:
-                self.annotate_server_names(ip, host, names[(host, uri)].get(key))
-
-    def annotate_ip(self, ip, flows) -> None:
-        """Annotate one IP address by the server names found in each configured field.
-
-        Parameters
-        ----------
-        ip : IP
-            IP object to annotate.
-        flows : pd.DataFrame
-            Flows of the IP.
-        """
-
+        result = {}
         for host, uri in self.fields:
-            self.annotate_server_names(ip, host, self.server_names(flows, host, uri))
+            label = self.field_label(host)
+            for key, pairs in self.server_names_by_ip(flows, self.daf_config["src_ip_field"], host, uri).items():
+                result.setdefault(key, {})[label] = pairs
+        return result
 
-    def annotate_server_names(self, ip, host: str, data) -> None:
-        """Annotate one IP address by the server names of one field.
+    def merge(self, old: dict, new: dict) -> dict:
+        """Merge the pairs of every field."""
 
-        Parameters
-        ----------
-        ip : IP
-            IP object to annotate.
-        host : str
-            Field of the server names.
-        data : list or None
-            [host, uri] pairs of the IP, see :meth:`server_names`.
-        """
+        merged = dict(old)
+        for label, pairs in new.items():
+            merged[label] = ordered_union(merged.get(label, []), pairs)
+        return merged
 
-        if data is not None:
-            ip.add_data(f"sni_annotator_{host.split(' ')[-1]}", data)
+    def evaluate(self, ip, evidence) -> None:
+        """Annotate the IP by the server names of every field."""
+
+        for label, pairs in (evidence or {}).items():
             (
                 group,
                 _class,
@@ -422,16 +303,7 @@ class SNIAnnotator(FlowAnnotator):
                 os_type,
                 os_version,
                 multi_flag,
-            ) = self.annotation_from_server_names(
-                data,
-                self.sni_db,
-                self.daf_config["min_annotation_count"],
-            )
-
-            if len(multi_flag) > 0:
-                ip.multi_device.append([host.split(" ")[-1], multi_flag])
-
-            ip.add_annotation(
-                f"sni_annotator_{host.split(' ')[-1]}",
-                Annotation(group, _class, os_family, os_type, os_version),
-            )
+            ) = self.annotation_from_server_names(pairs, self.sni_db, self.daf_config["min_annotation_count"])
+            if multi_flag:
+                ip.multi_device.append([label, multi_flag])
+            ip.add_annotation(f"{self.name}_{label}", Annotation(group, _class, os_family, os_type, os_version))

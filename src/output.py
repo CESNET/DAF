@@ -87,14 +87,14 @@ class OutputPaths:
         return f"{self.dataset_base}_annotated.csv"
 
     @property
-    def ip_data(self) -> str:
-        """Return the path of the exported IP data JSON."""
+    def state(self) -> str:
+        """Return the path of the state JSON, the reannotation file itself if given."""
 
-        if self.reannotation is None:
-            if self.dataset is not None:
-                return f"{self.dataset_base}_ip_data.json"
-            return f"{self.source_base}_ip_data.json"
-        return f"{self.reannotation_base}_ip_data_updated.json"
+        if self.reannotation is not None:
+            return self.reannotation
+        if self.dataset is not None:
+            return f"{self.dataset_base}_ip_data.json"
+        return f"{self.source_base}_ip_data.json"
 
 
 class AnnotationListExporter(Configurable):

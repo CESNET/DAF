@@ -11,11 +11,9 @@ including methods for merging annotations, exporting/importing data, and handlin
 """
 
 import ipaddress
-import json
 import logging
 from collections import Counter
-from pathlib import Path
-from typing import Any, Iterable, Iterator, TypeVar, Union
+from typing import Any, Iterable, Iterator, Optional, TypeVar
 
 from annotation import Annotation
 
@@ -28,110 +26,53 @@ MERGE_FAIL_LABEL = "IP:merge_annotation_fail"
 
 
 class IP:
-    """Represents an IP address.
-
-    This class provides methods to initialize an IP instance, compare IP objects,
-    update an instance with annotations and data from another instance, add annotations
-    and data to an IP, perform annotation by merging annotations, and retrieve the final annotation.
+    """One IP address with its evidence and evaluated annotations.
 
     Attributes
     ----------
     ip_addr : ipaddress.IPv4Address or ipaddress.IPv6Address
-        The IP address assigned to the instance.
+        The IP address.
+    evidence : dict
+        Evidence of the modules, the only part read back from the state file. Flow
+        modules store ``{window_key: evidence}``, IP modules store the evidence itself.
     final_annotation : Annotation
-        The final annotation of the IP.
+        Merged annotation of all modules.
     annotations : dict
-        A dictionary containing annotations added to the IP.
+        Annotation of every module.
     data : dict
-        A dictionary containing data added to the IP.
-    window_results : list
-        Compact per-window results of windowed processing, see :mod:`windows`.
+        Details of the evaluation (e.g. detector results), recomputed in every run.
     hand_miss : list
-        A list of cases where hand annotator tag is different from the final annotation.
+        Cases where the hand annotation differs from the merged annotation.
     one_miss : list
-        A list cases where final annotation was aborted due to one different tag.
+        Cases where the merge was aborted by one different tag.
     multi_device : list
-        A list cases where annotator created multiple different annotations.
-        Possibly due to multiple devices hiding behind one IP.
+        ``[label, evidence]`` of every module that flagged the IP as a possible
+        multi-device (NAT).
     """
 
     def __init__(self: TIP, ip_addr: str) -> None:
-        """Initialize a new instance of the IP class.
-
-        Parameters
-        ----------
-        self : TIP
-            The IP instance itself.
-        ip_addr : str
-            The IP address to be assigned to the instance.
-
-        Returns
-        -------
-        None
-        """
+        """Create an IP without evidence."""
 
         self.ip_addr = ipaddress.ip_address(ip_addr)
+        self.evidence = {}
+        self.reset_results()
+
+    def reset_results(self: TIP) -> None:
+        """Clear the evaluated annotations before a new evaluation."""
+
         self.final_annotation = Annotation()
         self.annotations = {}
         self.data = {}
-        self.window_results = []
-
         self.hand_miss = []
         self.one_miss = []
         self.multi_device = []
 
     def __eq__(self: TIP, other: Any) -> bool:
-        """Check if the IP object is equal to another object.
-
-        Parameters
-        ----------
-        self : TIP
-            The IP object.
-        other : Any
-            The object to compare with.
-
-        Returns
-        -------
-        bool
-            True if the IP object is equal to the other object, False otherwise.
-        """
+        """Compare by IP address, also with an address object."""
 
         if isinstance(other, IP):
             return self.ip_addr == other.ip_addr
         return self.ip_addr == other
-
-    def __iadd__(self: TIP, other: TIP) -> TIP:
-        """Update the current instance with the annotations, data, and other attributes from another instance.
-
-        Parameters
-        ----------
-        self : TIP
-            The current instance.
-        other : TIP
-            The instance to be added.
-
-        Returns
-        -------
-        TIP
-            The updated instance.
-        """
-
-        for key in self.annotations.keys():
-            if key in other.annotations:
-                logger.warning(f"Encountered multiple keys, while updating annotation: {key}")
-        for key in self.data.keys():
-            if key in other.data:
-                logger.warning(f"Encountered multiple keys, while updating data: {key}")
-
-        self.annotations.update(other.annotations)
-        self.data.update(other.data)
-        self.window_results.extend(other.window_results)
-
-        self.hand_miss.extend(other.hand_miss)
-        self.one_miss.extend(other.one_miss)
-        self.multi_device.extend(other.multi_device)
-
-        return self
 
     def add_annotation(self: TIP, annotator_name: str, annotation: Annotation) -> None:
         """Add an annotation to the IP.
@@ -288,55 +229,25 @@ class IP:
         return self.final_annotation.ret_annotation()
 
     def export(self) -> dict:
-        """Export the IP object as a dictionary for JSON serialization.
+        """Return the IP as a JSON-compatible dictionary."""
 
-        Returns
-        -------
-        dict
-            The IP object as a dictionary, suitable for JSON serialization.
-        """
-
-        result = {
+        return {
             "ip_addr": str(self.ip_addr),
             "final_annotation": self.final_annotation.export(),
             "annotations": {key: value.export() for key, value in self.annotations.items()},
-            "data": self.data,
-            "hand_miss": self.hand_miss,
-            "one_miss": self.one_miss,
             "multi_device": self.multi_device,
+            "one_miss": self.one_miss,
+            "hand_miss": self.hand_miss,
+            "data": self.data,
+            "evidence": self.evidence,
         }
-        if self.window_results:
-            result["window_results"] = self.window_results
-        return result
 
     @classmethod
     def load(cls, data: dict) -> TIP:
-        """Load the IP object from a dictionary.
-
-        Parameters
-        ----------
-        data : dict
-            Dictionary representing the IP object.
-            It should contain keys "ip_addr", "final_annotation", "annotations",
-            "data", "hand_miss", "one_miss", and "multi_device".
-
-        Returns
-        -------
-        TIP
-            The created instance of the IP class.
-        """
+        """Create an IP from an exported dictionary. Only the evidence is read back."""
 
         loaded_ip = cls(data["ip_addr"])
-        loaded_ip.final_annotation = Annotation.load(data["final_annotation"])
-        loaded_ip.annotations = {
-            name: Annotation.load(anno) for name, anno in data.get("annotations", {}).items()
-        }
-        loaded_ip.window_results = data.get("window_results", [])
-        loaded_ip.data = data.get("data", {})
-        loaded_ip.hand_miss = data.get("hand_miss", [])
-        loaded_ip.one_miss = data.get("one_miss", [])
-        loaded_ip.multi_device = data.get("multi_device", [])
-
+        loaded_ip.evidence = data.get("evidence", {})
         return loaded_ip
 
 
@@ -407,6 +318,11 @@ class IPCollection:
 
         return str(ip_addr.ip_addr if isinstance(ip_addr, IP) else ip_addr) in self.ips
 
+    def get(self, ip_addr: str) -> Optional[IP]:
+        """Return the IP object of an address string, None if it is missing."""
+
+        return self.ips.get(ip_addr)
+
     def __iter__(self) -> Iterator[IP]:
         """Iterate over the IP objects in insertion order."""
 
@@ -423,58 +339,4 @@ class IPCollection:
         return list(self.ips.values())
 
 
-class IPDataFile:
-    """JSON file with the complete state of annotated IP addresses.
-
-    Attributes
-    ----------
-    path : pathlib.Path
-        Path to the JSON file.
-    """
-
-    def __init__(self, path: Union[str, Path]) -> None:
-        """Initialize the file.
-
-        Parameters
-        ----------
-        path : str or pathlib.Path
-            Path to the JSON file.
-        """
-
-        self.path = Path(path)
-
-    def save(self, ip_addresses: Iterable) -> None:
-        """Export IP objects to the file.
-
-        Parameters
-        ----------
-        ip_addresses : Iterable
-            IP objects to export.
-        """
-
-        export_data = [ip.export() for ip in ip_addresses]
-        with open(self.path, "w", encoding="utf-8") as f:
-            json.dump(export_data, f, indent=4)
-
-    def load(self) -> list:
-        """Load IP objects from the file.
-
-        Returns
-        -------
-        list
-            Loaded IP objects.
-
-        Raises
-        ------
-        ValueError
-            If the file does not exist.
-        """
-
-        if not self.path.is_file():
-            logger.error("load_ip_data: path to reannotation file is not specified or incorrect")
-            raise ValueError("load_ip_data: path to reannotation file is not specified or incorrect")
-
-        with open(self.path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        return [IP.load(item) for item in data]
+__all__ = ["IP", "IPCollection", "MERGE_FAIL_LABEL"]

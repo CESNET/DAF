@@ -216,20 +216,21 @@ class HostnameAnnotator(IPAnnotator):
         )
         self.resolver = ReverseDNS(self.config["timeout"])
 
-    def annotate_ip(self, ip) -> None:
-        """Resolve the hostname of one IP address and annotate it.
+    def lookup(self, address: str) -> Optional[dict]:
+        """Resolve the hostname of one IP address, None if the lookup failed."""
 
-        Parameters
-        ----------
-        ip : IP
-            IP object to annotate.
-        """
+        try:
+            return {"hostname": self.resolver.resolve(address)}
+        except OSError:
+            return None
 
-        hostname = self.resolver.resolve(str(ip.ip_addr))
+    def evaluate(self, ip, evidence) -> None:
+        """Annotate the IP by rules matching its hostname."""
+
+        hostname = (evidence or {}).get("hostname")
         if hostname is None:
             return
-        ip.add_data("hostname_annotator", hostname)
-
+        ip.add_data(self.name, hostname)
         annotation = self.rules.annotation_for(hostname)
         if annotation is not None:
-            ip.add_annotation("hostname_annotator", annotation)
+            ip.add_annotation(self.name, annotation)

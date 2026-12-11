@@ -1,9 +1,8 @@
 # NAT Detector
 
 The NAT detector classifies each source IP's flow group with a trained model.
-It records every Boolean decision and probability in the IP object's
-existing `data` field, while retaining positive `multi_device` evidence for
-compatibility with existing DAF output.
+Positive decisions are added to `multi_device` with the probabilities of the
+flagged parts.
 
 ## Configuration
 
@@ -11,6 +10,13 @@ compatibility with existing DAF output.
 - `threshold`: Optional probability threshold. The default is `0.5`.
 - `feature_mapping`: Optional mapping from the model's canonical raw fields to
   columns in the input dataset.
+- `part_size`: Length of the parts the flows are split into, default `15min` (the
+  training window). Needs `daf.timestamp_field`.
+
+The flows of every window (or of the whole dataset without windowing) are split into
+parts of `part_size` starting at the first flow; incomplete parts are skipped. The
+probability of every part is saved, so a new `threshold` takes effect in reannotation.
+The IP is flagged if any part reaches the threshold.
 
 ```yaml
 nat_detector:
@@ -77,7 +83,8 @@ is_nat, probability = classifier.classify(ip_flows)
 
 DAF discovers `nat_detector.py` and runs its `NATDetector` module. Without
 `model_path`, `NATDetector` uses the TTL and source port heuristic (`field`,
-`min_unique_ttl`, `min_unique_src_ports`).
+`min_unique_ttl`, `min_unique_src_ports`). Its evidence are the sets of TTL values and
+source ports, so new thresholds take effect in reannotation.
 
 ## Training data
 
@@ -113,5 +120,4 @@ results live together in their model packages:
 - [`decision_tree`](final_models/decision_tree/README.md)
 - [`basic_tree`](final_models/basic_tree/README.md)
 
-Time-window training must use the same duration and timestamp policy as
-`daf.windowing` during execution.
+Time-window training must use the same duration as `part_size` during execution.

@@ -8,8 +8,8 @@ import pytest
 
 from config import ConfigError
 from core import IPAnnotator
-from helpers import ANNOTATORS, ROOT, daf_config, ips, module
-from pipeline import DAFRunner, ModuleRunner
+from helpers import ANNOTATORS, ROOT, daf_config, evaluate, module
+from pipeline import DAFRunner
 
 nmap = module(ANNOTATORS / "ip" / "nmap_annotator" / "nmap_annotator.py")
 
@@ -116,25 +116,35 @@ def test_passive_mode_provides_and_annotates_report_ips():
     module = annotator()
     source, provided = module.provide_ips()
 
-    module.run(provided)
+    evidence = module.collect(provided)
+    annotated = evaluate(module, evidence)
 
     assert source == str(EXAMPLE_XML.resolve())
-    assert isinstance(module, IPAnnotator) and not module.deferred
+    assert isinstance(module, IPAnnotator)
     annotations = {
-        str(ip.ip_addr): ip.annotations["nmap_annotator"].ret_annotation()
-        for ip in provided
+        address: ip.annotations["nmap_annotator"].ret_annotation()
+        for address, ip in annotated.items()
         if "nmap_annotator" in ip.annotations
     }
     assert annotations == EXPECTED
-    assert all("nmap_annotator" in ip.data for ip in provided)
+    assert set(evidence) == set(provided)
 
 
-def test_dataset_ips_missing_in_report_are_skipped():
-    ip = ips("10.0.0.1")[0]
+def test_dataset_ips_missing_in_report_are_checked_without_annotation():
+    module = annotator()
 
-    annotator().run([ip])
+    evidence = module.collect(["10.0.0.1"])
 
-    assert not ip.annotations and not ip.data
+    assert evidence == {"10.0.0.1": {"host": None}}
+    assert not evaluate(module, evidence)["10.0.0.1"].annotations
+
+
+def test_report_is_read_only_when_collecting(tmp_path):
+    module = annotator(xml_file=str(tmp_path / "missing.xml"))
+    module.ensure_setup()
+
+    with pytest.raises(FileNotFoundError):
+        module.collect(["10.0.0.1"])
 
 
 def test_runner_without_dataset(tmp_path):
@@ -197,7 +207,7 @@ def test_missing_nmap_executable(tmp_path):
         nmap.NmapScanner("missing-nmap-binary", ["-sT"]).scan(["192.0.2.1"], str(tmp_path / "o.xml"))
 
 
-def test_active_mode_scans_annotated_ips_except_multi_devices(tmp_path, fake_nmap):
+def test_active_mode_scans_all_ips(tmp_path, fake_nmap):
     output = tmp_path / "active.xml"
     module = annotator(
         mode="active",
@@ -207,17 +217,17 @@ def test_active_mode_scans_annotated_ips_except_multi_devices(tmp_path, fake_nma
         output_xml=str(output),
     )
     _, provided = module.provide_ips()
-    dataset_ips = ips("192.0.2.10", "192.0.2.30")
-    dataset_ips[1].multi_device.append(["NAT_detector", {"detected": True}])
 
-    module.run(dataset_ips + provided)
+    evidence = module.collect(["192.0.2.10", "10.0.0.9"] + provided)
+    annotated = evaluate(module, evidence)
 
-    assert module.deferred
-    assert [str(ip.ip_addr) for ip in provided] == ["192.0.2.20"]
-    assert (tmp_path / "targets.txt").read_text().split() == ["192.0.2.10", "192.0.2.20"]
+    assert provided == ["192.0.2.20"]
+    assert (tmp_path / "targets.txt").read_text().split() == ["192.0.2.10", "10.0.0.9", "192.0.2.20"]
     assert output.is_file()
-    assert dataset_ips[0].annotations["nmap_annotator"].ret_annotation() == EXPECTED["192.0.2.10"]
-    assert provided[0].annotations["nmap_annotator"].os_family == "windows"
+    assert annotated["192.0.2.10"].annotations["nmap_annotator"].ret_annotation() == EXPECTED["192.0.2.10"]
+    assert annotated["192.0.2.20"].annotations["nmap_annotator"].os_family == "windows"
+    # scanned, but not in the report
+    assert evidence["10.0.0.9"] == {"host": None}
 
 
 def test_active_mode_can_scan_only_configured_targets(tmp_path, fake_nmap):
@@ -231,9 +241,10 @@ def test_active_mode_can_scan_only_configured_targets(tmp_path, fake_nmap):
     )
     _, provided = module.provide_ips()
 
-    module.run(ips("192.0.2.10") + provided)
+    evidence = module.collect(["192.0.2.10"] + provided)
 
     assert (tmp_path / "targets.txt").read_text().split() == ["192.0.2.1"]
+    assert set(evidence) == {"192.0.2.1"}
 
 
 def test_failed_nmap_run_is_reported(tmp_path):
@@ -244,31 +255,3 @@ def test_failed_nmap_run_is_reported(tmp_path):
     with pytest.raises(RuntimeError, match="scan failed"):
         nmap.NmapScanner(str(script), ["-sT"]).scan(["192.0.2.1"], str(tmp_path / "o.xml"))
 
-
-class OrderAnnotator(IPAnnotator):
-    """IP annotator recording the order of the runs."""
-
-    name = "order_annotator"
-    order = []
-
-    def __init__(self, config, deferred):
-        super().__init__(config)
-        self._deferred = deferred
-
-    @property
-    def deferred(self):
-        return self._deferred
-
-    def annotate_ip(self, ip):
-        self.order.append(self._deferred)
-
-
-@pytest.mark.parametrize("threads", [False, True])
-def test_deferred_modules_run_last(threads):
-    config = daf_config(order_annotator={})
-    OrderAnnotator.order = []
-    modules = [OrderAnnotator(config, True), OrderAnnotator(config, False)]
-
-    ModuleRunner(modules, threads).run(ips("10.0.0.1"), {})
-
-    assert OrderAnnotator.order == [False, True]

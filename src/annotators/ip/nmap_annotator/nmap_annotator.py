@@ -23,7 +23,7 @@ from xml.etree import ElementTree
 
 from config import Requirement
 from core import IPAnnotator, IPSource
-from ip import IP, Annotation
+from ip import Annotation
 
 logger = logging.getLogger("Nmap Annotator")
 
@@ -789,21 +789,18 @@ class NmapTargets:
 
 
 class NmapAnnotator(IPAnnotator, IPSource):
-    """Annotate IP addresses from an Nmap XML report.
+    """Annotate IP addresses from Nmap evidence.
 
     The annotator works in one of two modes (``mode``):
 
-    - ``passive`` (default): a completed report (``xml_file``) is imported. As an
-      :class:`IPSource`, the annotator adds the IPs of the report, so it can run
-      without a dataset.
-    - ``active``: DAF runs Nmap itself (:class:`NmapScanner`). The annotated IPs
-      (if ``scan_dataset_ips``) except IPs flagged as multi-devices, and the
-      configured ``targets`` are scanned in one Nmap run. The module is deferred, so
-      the scan starts after the detectors have flagged multi-devices. The configured
-      targets are added to the annotated IPs.
+    - ``passive`` (default): a completed report (``xml_file``) is imported. The IPs
+      of the report are added to the annotated IPs.
+    - ``active``: DAF runs Nmap itself (:class:`NmapScanner`) on the IPs without
+      evidence (if ``scan_dataset_ips``) and on the configured ``targets``. Possible
+      NAT IPs are scanned too, their flag disqualifies them anyway.
 
-    The parsed evidence is stored under ``IP.data["nmap_annotator"]`` of every IP found
-    in the report and at most one annotation per host is created from the rule database.
+    The report is read only when the module collects. Evidence of a scanned IP missing
+    in the report is ``{"host": None}``, so it is not scanned again.
 
     Attributes
     ----------
@@ -813,8 +810,6 @@ class NmapAnnotator(IPAnnotator, IPSource):
         Scanner of the active mode.
     targets : NmapTargets or None
         Configured targets of the active mode.
-    evidence_by_ip : dict
-        Parsed evidence keyed by IP address string.
     classifier : NmapHostClassifier
         Translation of host evidence into annotations.
     """
@@ -840,11 +835,6 @@ class NmapAnnotator(IPAnnotator, IPSource):
     def __init__(self, config: dict) -> None:
         """Check the configuration and prepare the scanner of the active mode.
 
-        Parameters
-        ----------
-        config : dict
-            Complete DAF configuration.
-
         Raises
         ------
         ValueError
@@ -864,13 +854,7 @@ class NmapAnnotator(IPAnnotator, IPSource):
                 dry_run=self.config["dry_run"],
             )
             self.targets = NmapTargets(list(self.config["targets"]))
-        self.evidence_by_ip = {}
-
-    @property
-    def deferred(self) -> bool:
-        """Run the active scan after the other modules flagged multi-devices."""
-
-        return self.mode == "active"
+        self._report = None
 
     @property
     def output_xml(self) -> str:
@@ -887,94 +871,58 @@ class NmapAnnotator(IPAnnotator, IPSource):
         return str(Path(self.config["xml_file"]).resolve())
 
     def setup(self) -> None:
-        """Load the rule database and, in the passive mode, parse the XML report."""
+        """Load the rule database."""
 
         self.classifier = NmapHostClassifier(
             NmapRuleSet(self.config["db_file"]),
             self.config["min_os_accuracy"],
             self.config["min_service_confidence"],
         )
-        if self.mode == "passive":
-            self.evidence_by_ip = NmapReportParser.parse(self.xml_path)
+
+    def report(self) -> dict:
+        """Return the parsed passive report, read on first use."""
+
+        if self._report is None:
+            self._report = NmapReportParser.parse(self.xml_path)
+        return self._report
 
     def provide_ips(self) -> tuple:
-        """Provide the source name and IP objects of the module's input.
+        """Return the report path and its IPs (passive) or the configured targets (active)."""
 
-        Returns
-        -------
-        tuple
-            Absolute XML report path and new IP objects: the hosts of the report in
-            the passive mode, the configured targets in the active mode.
-        """
-
-        self.ensure_setup()
         if self.mode == "active":
-            return self.xml_path, [IP(ip_addr) for ip_addr in self.targets.addresses]
-        return self.xml_path, [IP(ip_addr) for ip_addr in self.evidence_by_ip]
+            return self.xml_path, list(self.targets.addresses)
+        return self.xml_path, list(self.report())
 
-    def select_scan_targets(self, ip_addresses: list) -> List[str]:
-        """Select the targets of the active scan.
+    def select_scan_targets(self, addresses: List[str]) -> List[str]:
+        """Return the addresses to scan, without duplicates."""
 
-        Parameters
-        ----------
-        ip_addresses : list
-            IP objects annotated in this run.
-
-        Returns
-        -------
-        list
-            IP address strings without duplicates. IPs flagged as multi-devices are
-            not scanned.
-        """
-
-        targets = []
         if self.config["scan_dataset_ips"]:
-            targets.extend(str(ip.ip_addr) for ip in ip_addresses)
-        else:
-            requested = set(self.targets.addresses)
-            targets.extend(str(ip.ip_addr) for ip in ip_addresses if str(ip.ip_addr) in requested)
-        flagged = {str(ip.ip_addr) for ip in ip_addresses if ip.multi_device}
-        if flagged:
-            logger.info(f"    -- {len(flagged)} multi-device IPs are not scanned")
-        return [target for target in dict.fromkeys(targets) if target not in flagged]
+            return list(dict.fromkeys(addresses))
+        requested = set(self.targets.addresses)
+        return [address for address in dict.fromkeys(addresses) if address in requested]
 
-    def before_run(self, ip_addresses: list, flows_by_ip: dict) -> None:
-        """Run the active scan of this run's IPs and parse its report.
+    def collect(self, addresses: List[str]) -> dict:
+        """Collect evidence of the addresses from the report or from a new scan."""
 
-        Parameters
-        ----------
-        ip_addresses : list
-            IP objects annotated in this run.
-        flows_by_ip : dict
-            Not used.
-        """
+        if self.mode == "passive":
+            report = self.report()
+            return {address: report.get(address, {"host": None}) for address in addresses}
 
-        if self.mode != "active":
-            return
-        targets = self.select_scan_targets(ip_addresses)
+        targets = self.select_scan_targets(addresses)
         if not targets:
             logger.info("    -- no IPs to scan")
-            self.evidence_by_ip = {}
+            return {}
+        if not self.scanner.scan(targets, self.output_xml):
+            return {}
+        report = NmapReportParser.parse(self.output_xml)
+        return {address: report.get(address, {"host": None}) for address in targets}
+
+    def evaluate(self, ip, evidence) -> None:
+        """Translate the Nmap evidence of one IP into an annotation."""
+
+        host = (evidence or {}).get("host")
+        if host is None or host["status"].get("state") != "up":
             return
-        if self.scanner.scan(targets, self.output_xml):
-            self.evidence_by_ip = NmapReportParser.parse(self.output_xml)
-        else:
-            self.evidence_by_ip = {}
-
-    def annotate_ip(self, ip) -> None:
-        """Translate the Nmap evidence of one IP into an annotation.
-
-        Parameters
-        ----------
-        ip : IP
-            IP object to annotate. IPs missing in the report are skipped.
-        """
-
-        evidence = self.evidence_by_ip.get(str(ip.ip_addr))
-        if evidence is None:
-            return
-        ip.add_data("nmap_annotator", evidence)
-        if evidence["host"]["status"].get("state") == "up":
-            annotation = Annotation(*self.classifier.classify(evidence["host"]))
-            if not annotation.is_empty():
-                ip.add_annotation("nmap_annotator", annotation)
+        annotation = Annotation(*self.classifier.classify(host))
+        if not annotation.is_empty():
+            ip.add_annotation(self.name, annotation)

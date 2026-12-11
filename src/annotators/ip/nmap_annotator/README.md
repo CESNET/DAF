@@ -1,6 +1,6 @@
 # Nmap Annotator
 
-**Module:** `NmapAnnotator` in `nmap_annotator.py`, an IP-based annotator (`IPAnnotator`) and an IP source (`IPSource`). It runs once per IP, also in windowed processing.
+**Module:** `NmapAnnotator` in `nmap_annotator.py`, an IP-based annotator (`IPAnnotator`) and an IP source (`IPSource`). Its evidence is collected once per IP.
 
 The Nmap annotator maps the evidence of an Nmap XML report to DAF's device and
 operating-system taxonomies. It works in one of two modes:
@@ -47,7 +47,7 @@ the service identification, not the probability that the host runs a distributio
 Paths are resolved relative to DAF's working directory, like other DAF configuration
 paths.
 
-The complete parsed evidence is saved under `IP.data["nmap_annotator"]`. The
+The complete parsed evidence is saved as the module evidence of the IP in the state JSON. The
 annotator contributes at most one normal DAF annotation per host. A report can be the
 only input, or its IPs can be combined with a flow dataset.
 
@@ -80,9 +80,9 @@ nmap_annotator:
 - **Targets** are the annotated IPs (dataset IPs filtered by `daf.ip_ranges`) if
   `scan_dataset_ips` is true, plus all addresses of the configured `targets`. Configured
   targets are added to the annotated IPs, so DAF can run without a dataset.
-- **Multi-devices are not scanned.** The active annotator runs after the other modules
-  (it is *deferred*), so IPs already flagged as multi-devices (e.g. by the NAT detector)
-  are skipped. In windowed processing it runs once after all windows.
+- **All IPs are scanned**, also IPs flagged as possible NAT; the flag disqualifies them
+  anyway. Only IPs without Nmap evidence are scanned, a scanned IP missing in the report
+  is saved as `{"host": null}` and not scanned again.
 - **One scan** covers all targets. Targets are passed to Nmap in a temporary file
   (`-iL`), the report is written by `-oX` and Nmap is started without a shell.
   `arguments` must not contain `-iL`, `-oX` or `-oA`.

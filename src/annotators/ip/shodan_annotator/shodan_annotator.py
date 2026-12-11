@@ -9,10 +9,10 @@ File: shodan_annotator.py
 Description: Shodan annotator module used to annotate IP addresses with Shodan-based metadata.
 """
 
-import ipaddress
 import logging
 import time
 from pathlib import Path
+from typing import Optional
 
 import requests
 
@@ -46,126 +46,83 @@ class ShodanClient:
         """
 
         self.config = config
+        self.last_api_request = 0.0
 
-    def has_data(self, ip: ipaddress.IPv4Address) -> bool:
-        """Function checks if shodan has information about IP.
-        Uses public API: Shodan Internet DB
-
-        Parameters
-        ----------
-        ip : ipaddress.IPv4Address
-            IP to check availability
-
-        Returns
-        -------
-        bool
-            True is data available, False otherwise.
-        """
+    def get(self, url: str) -> Optional[requests.Response]:
+        """GET a URL, retrying timeouts and rate limits (429) with a growing wait. None if the request failed."""
 
         timeouts = 0
         while True:
             try:
-                resp = requests.get(
-                    f"{self.config['shodan_idb_url']}{ip}",
-                    timeout=self.config["http_request_timeout"],
-                )
-                break
-            except requests.ConnectionError as e:
-                logger.error(f"ERROR: Shodan IDB API connection error: {e}")
-                return False
+                resp = requests.get(url, timeout=self.config["http_request_timeout"])
+                if resp.status_code != 429:
+                    return resp
+            except requests.ConnectionError as error:
+                logger.error(f"Shodan connection error: {error}")
+                return None
             except requests.Timeout:
-                # Timeout, maybe a rate-limitter blocked us, wait for a while and try again
-                timeouts += 1
-                if timeouts > self.config["max_timeouts"]:
-                    return False
-                wait_time = self.config["base_wait_time"] * 2 ** (
-                    timeouts - 1
-                )  # increase wait time, 10 sec, 20 sec, 40 sec, 80 sec,...
-                time.sleep(wait_time)
-                continue
+                pass
+            # maybe a rate limiter blocked us, wait 10, 20, 40, ... seconds
+            timeouts += 1
+            if timeouts > self.config["max_timeouts"]:
+                return None
+            time.sleep(self.config["base_wait_time"] * 2 ** (timeouts - 1))
 
-        if resp.status_code == 200:
-            return True
+    def get_api(self, url: str) -> Optional[requests.Response]:
+        """GET a URL of the main API, at most one request per ``api_interval`` seconds."""
 
-        return False
+        wait = self.last_api_request + self.config["api_interval"] - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        self.last_api_request = time.monotonic()
+        return self.get(url)
 
-    def query(self, ip: ipaddress.IPv4Address) -> tuple:
-        """
-        Retrieve Shodan annotation data for a given IP address.
-
-        Parameters
-        ----------
-        ip : ipaddress.IPv4Address
-            IP address to retrieve Shodan annotation for.
+    def query(self, ip: str) -> Optional[dict]:
+        """Return the OS and open ports Shodan knows about an IP.
 
         Returns
         -------
-        tuple
-            Tuple containing:
-            - str or None: Operating system information from Shodan.
-            - list or None: List of open ports from Shodan.
-            - tuple or None: (group, class, os_family, os_type, os_version) annotation, or None if unavailable.
-        """
-        # Check if shodan has data for IP
-        if self.has_data(ip) is False:
-            return None, None, None
+        dict or None
+            ``{"os", "ports"}`` (both None if Shodan has no data), or None if a request
+            failed and the IP should be tried again later.
 
-        # Load Shodan API key
+        Raises
+        ------
+        FileNotFoundError
+            If the API key file does not exist.
+        RuntimeError
+            If the API key is refused.
+        """
+
+        # The free InternetDB tells whether Shodan knows the IP at all.
+        resp = self.get(f"{self.config['shodan_idb_url']}{ip}")
+        if resp is None:
+            return None
+        if resp.status_code == 404:
+            return {"os": None, "ports": None}
+        if resp.status_code != 200:
+            logger.warning(f"Shodan InternetDB answered {resp.status_code} for {ip}, tried again later")
+            return None
+
         key_file = Path(self.config["shodan_api_key_file"])
         if not key_file.exists():
             logger.error(f"Shodan API key file {key_file} does not exist")
-            raise FileNotFoundError(
-                f"Shodan Annotator, path to API key file does not exist: {key_file}"
-            )
+            raise FileNotFoundError(f"Shodan Annotator, path to API key file does not exist: {key_file}")
+        api_key = key_file.read_text().strip()
 
-        with key_file.open("r") as file:
-            api_key = file.read().strip()
-
-        # Gather data from API
-        timeouts = 0
-        while True:  # to support repeat after timeout
-            try:
-                resp = requests.get(
-                    f"{self.config['shodan_api_url']}{ip}?key={api_key}",
-                    timeout=self.config["http_request_timeout"],
-                )
-                break
-            except requests.ConnectionError as e:
-                print(f"ERROR: Shodan API connection error: {e}")
-                return None, None, None
-            except requests.Timeout:
-                # Timeout, maybe a rate-limitter blocked us, wait for a while and try again
-                timeouts += 1
-                if timeouts > self.config["max_timeouts"]:
-                    return None, None, None
-                wait_time = self.config["base_wait_time"] * 2 ** (
-                    timeouts - 1
-                )  # increase wait time, 10 sec, 20 sec, 40 sec, 80 sec,...
-                time.sleep(wait_time)
-                continue
-
+        resp = self.get_api(f"{self.config['shodan_api_url']}{ip}?key={api_key}")
+        if resp is None:
+            return None
         if resp.status_code == 401:
             logger.error("Shodan unauthorized. Check your API key.")
             raise RuntimeError("Shodan Annotator:: Shodan unauthorized. Check your API key.")
-
-        # Process it
-        if resp.status_code == 200:
-            resp_json = resp.json()
-            (
-                group,
-                _class,
-                os_family,
-                os_type,
-                os_version,
-            ) = ShodanClient.to_annotation(resp_json["os"], resp_json["ports"])
-
-            return (
-                resp_json["os"],
-                resp_json["ports"],
-                (group, _class, os_family, os_type, os_version),
-            )
-
-        return None, None, None
+        if resp.status_code == 404:
+            return {"os": None, "ports": None}
+        if resp.status_code != 200:
+            logger.warning(f"Shodan API answered {resp.status_code} for {ip}, tried again later")
+            return None
+        data = resp.json()
+        return {"os": data.get("os"), "ports": data.get("ports")}
 
     @staticmethod
     def to_annotation(os, ports):
@@ -283,6 +240,7 @@ class ShodanAnnotator(IPAnnotator):
         Requirement("base_wait_time", (int, float), default=10, minimum=0),
         Requirement("http_request_timeout", (int, float), default=5, minimum=0),
         Requirement("max_timeouts", int, default=5, minimum=0),
+        Requirement("api_interval", (int, float), default=1, minimum=0),
     )
 
     def setup(self) -> None:
@@ -290,16 +248,14 @@ class ShodanAnnotator(IPAnnotator):
 
         self.client = ShodanClient(self.config)
 
-    def annotate_ip(self, ip) -> None:
-        """Query Shodan for one IP address and annotate it.
+    def lookup(self, address: str) -> Optional[dict]:
+        """Query Shodan for one IP address."""
 
-        Parameters
-        ----------
-        ip : IP
-            IP object to annotate.
-        """
+        return self.client.query(address)
 
-        shodan_os, shodan_open_ports, annotations = self.client.query(ip.ip_addr)
-        ip.add_data("shodan_annotation", [shodan_os, shodan_open_ports])
-        if annotations is not None:
-            ip.add_annotation("shodan_annotation", Annotation(*annotations))
+    def evaluate(self, ip, evidence) -> None:
+        """Annotate the IP by the OS and open ports from Shodan."""
+
+        if not evidence or (evidence["os"] is None and not evidence["ports"]):
+            return
+        ip.add_annotation(self.name, Annotation(*ShodanClient.to_annotation(evidence["os"], evidence["ports"] or [])))

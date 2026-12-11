@@ -11,12 +11,13 @@ DAF performs both **initial annotation** and **reannotation** using saved JSON s
 - IP-based and flow-based annotators
 - Parallel or sequential annotator execution
 - Annotation merging and conflict handling
-- Windowed processing of large datasets with window voting
-- Reannotation support
+- Evidence saved per IP, evaluated again with any configuration
+- Adding new data to a previous result (reannotation), optional time windows
+- IP-based data collected during long captures (`--ip-only`)
 - Per-IP metadata and annotation logs
 - Full dataset output with appended annotations
 - Detailed annotation statistics
-- JSON export of IP annotation state
+- JSON state of all evidence
 
 ## Installation
 
@@ -54,14 +55,14 @@ Example usage, run from the `src` directory:
 ./daf.py --config ../examples/basic/daf_config_example.yml --dataset ../examples/basic/example_dataset.csv --logfile ../examples/basic/daf_example.log
 ```
 
-Output files are saved next to the selected dataset. A timestamped example using
-15-minute windows is available under `examples/windowing` (`examples/windowing/run.sh`).
+Output files are saved next to the selected dataset. A timestamped example with
+1-hour windows and the ML NAT detector is available under `examples/windowing`.
 
 ## Outputs
 
 - `*_annotated.csv`: Dataset with appended annotations  
 - `*_ip_annotation_list.csv`: Final (and optionally per-annotator) annotation of every IP  
-- `*_ip_data.json`: Per-IP annotation export  
+- `*_ip_data.json`: State of the run: evidence of every IP, see [Reannotation](#reannotation)  
 - Logs to console or file  
 - Printed annotation statistics  
 
@@ -71,7 +72,9 @@ Output files are saved next to the selected dataset. A timestamped example using
 - `--dataset`: Path to CSV dataset with flow records  
 - `--logfile`: `True` (console, default), a filename (file logging), or `False` (disable logging)  
 - `-d`: CSV delimiter. Default: ','  
-- `--reannotation`: Load data from previous annotation JSON file  
+- `--reannotation`: State JSON of a previous run, see [Reannotation](#reannotation). IP-based annotators (Shodan, Nmap, Hostname, ...) are not run  
+- `--ip-annotators`: With `--reannotation`, run IP-based annotators too, only for IPs that have no data from them yet  
+- `--ip-only`: Only run IP-based annotators on the IPs of `--dataset` and save the state  
 
 An enabled annotator may also supply its own input (an `IPSource`, e.g. the Nmap
 annotator). DAF can therefore run without a dataset; with both, DAF annotates the union
@@ -116,15 +119,16 @@ hand_annotator:
   - `ip_ranges`: IP filtering strategy (`"ALL"` or path to a CSV with IP addresses and networks)  
   - `src_ip_field`, `dst_ip_field`: Field names for source/destination IP  
   - `src_port_field`, `dst_port_field`: Field names for source/destination port  
-  - `annotators_path`: Folder with annotator modules  
-  - `detectors_path`: Folder with detector modules  
+  - `timestamp_field`: Timestamp column, needed by windowing and the NAT detector model  
+  - `annotators_path`: Folder with annotator modules (relative or absolute path)  
+  - `detectors_path`: Folder with detector modules (relative or absolute path)  
   - `os_taxonomy_path`, `device_taxonomy_path`: Paths to the taxonomies  
   - `min_annotation_count`: Minimum consistent samples per label  
   - `min_annotators_count`: Minimum agreeing annotators to accept label  
-  - `threads`: Use multi-threading for annotation  
+  - `threads`: Run IP-based annotators in background threads  
   - `export_full_annotation`: Include all fields in output dataset  
-  - `data_export`: Export IP-level data as JSON  
-  - `windowing`: Optional windowed processing, see [Windowed processing](#windowed-processing)  
+  - `data_export`: Save the state JSON  
+  - `windowing`: Optional time windows, see [Windowing](#windowing)  
 
 - **`module`**
   - `enabled`: `True` / `False`  
@@ -135,29 +139,42 @@ the model to columns in the input dataset.
 
 ## How It Works
 
-1. **Input**: CSV flow records, an annotator-owned source such as an Nmap XML report, or both. Dataset IPs are selected from the source (and optionally destination) IP column and filtered by `ip_ranges`.
-2. **Modular Annotation**: Annotator and detector modules process the IPs and output partial device annotations (e.g., OS, class, group) or multi-device evidence.
-3. **Merging**: Annotations are merged using a voting mechanism (`min_annotation_count`, `min_annotators_count`).
-4. **Finalization**: Results are stored per IP and optionally exported.
-5. **Reannotation**: Optionally loads a saved annotation file and only annotates new/unseen IPs.
+Every module works in two steps:
+
+1. **Collect** (expensive): read the flows or ask the network (Shodan, DNS, Nmap). The
+   result is the *evidence* of every IP, saved in the state JSON.
+2. **Evaluate** (cheap): turn the evidence into annotations and multi-device flags with
+   the current configuration (thresholds, databases, rules).
+
+A run:
+
+1. **Input**: CSV flow records, an annotator-owned source such as an Nmap XML report, or
+   both. Dataset IPs are selected from the source (and optionally destination) IP column
+   and filtered by `ip_ranges`. Only the columns the enabled modules need are loaded.
+2. **Collection**: IP-based annotators run in the background (first run,
+   `--ip-annotators`, `--ip-only`), flow-based modules collect evidence of the dataset.
+3. **Evaluation**: every IP of the state is evaluated, then the annotations are merged
+   (`min_annotators_count`).
+4. **Output**: annotation list, annotated dataset and the state JSON.
 
 ## Architecture
 
 DAF is object oriented. The entry point `daf.py` (`main()`) parses the arguments, sets
 up logging, loads the configuration with `ConfigLoader` and runs a `DAFApplication`
-created with it. The application loads the taxonomies and the modules, selects the
-runner (windowed or not) and starts the annotation process:
+created with it. The application loads the taxonomies and the modules and starts the
+annotation process:
 
 | File | Classes |
 | --- | --- |
-| `daf.py` | `DAFApplication` (loads modules, selects and starts the runner), `main()` |
+| `daf.py` | `DAFApplication` (loads modules, starts the runner), `main()` |
 | `config.py` | `ConfigLoader`, `Requirement`, `Configurable`, `ConfigError` |
 | `core.py` | `DAFModule`, `IPAnnotator`, `FlowAnnotator`, `Detector`, `IPSource` (module base classes) |
 | `loader.py` | `ModuleLoader` (module discovery, import and initialization) |
-| `pipeline.py` | `ModuleRunner` (threads, error handling), `DAFRunner`, `WindowedDAFRunner` |
-| `windows.py` | `WindowConfig`, `RowWindowIterator`, `TimeWindowIterator`, `WindowVoting`, `WindowResolver`, window results |
-| `dataset.py`, `ip_ranges.py` | `FlowDataset`, `IPSelector` (dataset IPs filtered by `ip_ranges`) |
-| `ip.py`, `annotation.py` | `IP`, `IPCollection`, `IPDataFile`, `Annotation` |
+| `pipeline.py` | `DAFRunner` (collection, evaluation, output), `IPEvidenceCollector` (background IP collection) |
+| `state.py` | `DAFState` (state JSON: datasets, windows, evidence), `file_sha256` |
+| `windows.py` | `WindowConfig`, `Piece`, time helpers |
+| `ip_ranges.py` | `IPSelector` (dataset IPs filtered by `ip_ranges`) |
+| `ip.py`, `annotation.py` | `IP`, `IPCollection`, `Annotation` |
 | `output.py`, `stats.py` | `OutputPaths`, `AnnotationListExporter`, `DatasetAnnotator`, `AnnotationStatistics` |
 | `taxonomy_checker.py` | `TaxonomyChecker` |
 
@@ -186,11 +203,11 @@ declare their keys of the `daf` section in the same way, e.g. `IPSelector` requi
 Every annotator and detector is a class derived from one of the module kinds in
 `core.py`:
 
-| Base class | Input | Windowed processing | Modules |
+| Base class | Evidence | Collected | Modules |
 | --- | --- | --- | --- |
-| `IPAnnotator` | IP address only | Runs **once** for every IP | `hand_annotator`, `hostname_annotator`, `shodan_annotator`, `nmap_annotator` |
-| `FlowAnnotator` | Flows of the IP | Runs in **every window** | `sni_annotator`, `useragent_annotator`, `mac_annotator` |
-| `Detector` | Flows of the IP | Runs in **every window** | `nat_detector` |
+| `IPAnnotator` | lookup result of the IP | **once** per IP | `hand_annotator`, `hostname_annotator`, `shodan_annotator`, `nmap_annotator` |
+| `FlowAnnotator` | from the flows of the IP | from **every dataset** (and window) | `sni_annotator`, `useragent_annotator`, `mac_annotator` |
+| `Detector` | from the flows of the IP | from **every dataset** (and window) | `nat_detector` |
 
 Modules are placed in folders by their kind:
 
@@ -200,10 +217,9 @@ src/annotators/flow/    sni_annotator, useragent_annotator, mac_annotator
 src/detectors/          nat_detector (detectors are flow-based)
 ```
 
-IP-based annotators receive every selected IP, including IPs without source flows.
-Flow-based annotators receive only IPs with source flows and validate the dataset
-columns they need before the run. A detector does not create an annotation: its
-result is stored in `IP.data[<detector>]` and positive results are added to
+Flow evidence of several datasets or windows is combined by the module (`merge`, a
+union for most modules), so a dataset split into parts gives the same result as one run.
+A detector does not create an annotation, it adds `[label, evidence]` to
 `IP.multi_device`. A module may also be an `IPSource` (mixin) providing IP addresses
 from its own input, which are added to the dataset IPs.
 
@@ -232,50 +248,32 @@ from its own input, which are added to the dataset IPs.
 - A tag is accepted if it appears at least `min_annotation_count` times.
 - If more than one tag is found, no annotation is assigned. If two tags are found and one meets `min_annotation_count` while the other appears only once, conflict is logged as `one_miss`.
 - If `hand_annotator` is present, it overrides other values. Discrepancies are tracked in `hand_miss`.
-- Multi-device detection or NAT is flagged via `multi_device`.
+- Multi-device detection or NAT is flagged via `multi_device` (`possible_NAT` in the annotation list), with the module and its evidence.
+- Inside SNI and User-Agent annotators, a tie of the most common values gives no value.
 
-## Windowed processing
+## Windowing
 
-DAF can process a dataset in time or row windows instead of loading it to memory at once:
+Flow evidence can be stored per time window:
 
 ```yaml
 daf:
+  timestamp_field: TIME_FIRST
   windowing:
     enabled: true
-    type: time            # time or rows
-    size: 15min           # pandas duration (or seconds) for time, row count for rows
-    timestamp_field: TIME_FIRST
-    consensus: majority   # majority or threshold
-    threshold: 0.5        # used by consensus: threshold
+    size: 1h              # pandas duration or seconds
 ```
 
-Time-windowed CSV input must be sorted by `timestamp_field`; window bounds are
-`[start, end)`. For fixed row windows, use `type: rows` and a positive integer `size`.
+- Windows are aligned to the clock (`1h` windows start at full hours), the input does
+  not need to be sorted.
+- Evidence of all windows is combined before evaluation, so the result is the same as
+  without windowing. Nothing is lost in small windows.
+- A window already in the state is skipped (with a warning) when new data is added, so
+  overlapping files cannot count data twice.
+- A state created with windowing must be continued with the same windowing.
 
-Processing of the windows:
-
-1. **Flow-based modules** (flow annotators and detectors) run in every window.
-2. **Multi-devices are not processed again**: once an IP is flagged as a multi-device
-   in a window (e.g. NAT, more MAC addresses), it is skipped in all later windows. Its
-   final result keeps the flag, the index of the window and the evidence.
-3. **Window voting**: for every flow-based annotator, its annotations from all windows
-   are combined into one annotation. Voting is hierarchical (group → class,
-   os_family → os_type → os_version) and missing values abstain:
-   - `majority`: a value needs more than 1/2 of the votes,
-   - `threshold`: a value needs at least `threshold` (0 < threshold ≤ 1) of the votes.
-
-   Ties abstain. If the windows of one annotator describe incompatible operating
-   systems, the IP is flagged as a multi-device.
-4. **IP-based modules** run only once for every IP, after all windows.
-5. The final annotation is merged from the voted flow-based annotations and the
-   IP-based annotations, as in the processing without windows.
-
-When `data_export` is enabled, `_ip_data.json` includes the voted annotations, the
-voting summary (`data["window_voting"]`) and the compact result of each window
-(`window_results`). Time-windowed reannotation processes only previously unseen IP and
-window combinations, keeps saved multi-device IPs skipped and runs IP-based modules only
-for unseen IPs. Row-window reannotation is not supported because row positions are not
-stable.
+The NAT detector model always splits its input (a window, or the whole dataset) into
+15-minute parts starting at the first flow, its training window. Incomplete parts are
+skipped and the IP is flagged if any part reaches `threshold`.
 
 ## Annotators
 
@@ -304,37 +302,36 @@ from core import FlowAnnotator
 
 
 class ExampleAnnotator(FlowAnnotator):
-    """Annotate IPs that use the TTL 128 as Windows devices."""
+    """Annotate IPs that use only the TTL 128 as Windows devices."""
 
     name = "example_annotator"          # configuration section and annotation key
     description = "example annotation"  # label of progress logs
-    REQUIREMENTS = (Requirement("field", str),)  # keys of the module section
-    DAF_REQUIREMENTS = ()                        # keys of the daf section it reads
-
-    def setup(self) -> None:
-        """Load databases, called once before the first run."""
+    REQUIREMENTS = (Requirement("field", str),)               # keys of the module section
+    DAF_REQUIREMENTS = (Requirement("src_ip_field", str),)    # keys of the daf section
 
     def required_columns(self) -> tuple:
-        """Return the dataset columns checked before the run."""
-
         return (self.config["field"],)
 
-    def annotate_ip(self, ip, flows) -> None:
-        """Annotate one IP by its flows."""
+    def collect(self, flows, piece=None) -> dict:
+        """Evidence of every source IP: its distinct TTL values."""
 
-        if (flows[self.config["field"]] == 128).all():
+        pairs = flows[[self.daf_config["src_ip_field"], self.config["field"]]].drop_duplicates()
+        result = {}
+        for address, ttl in pairs.itertuples(index=False):
+            result.setdefault(str(address), []).append(int(ttl))
+        return result
+
+    def evaluate(self, ip, evidence) -> None:
+        """Annotate one IP from its evidence (merged over all data)."""
+
+        if evidence == [128]:
             ip.add_annotation(self.name, Annotation(None, None, "windows", "windows", None))
 ```
 
-An IP-based annotator implements `annotate_ip(self, ip)` instead, a detector implements
-`detect(self, ip, flows)` returning a dictionary with the boolean key `detected`.
+Evidence must be JSON-compatible. The default `merge` is an ordered union of lists;
+override it for other evidence. An IP-based annotator implements `lookup(address)`
+(return None if the lookup failed, so it is tried again later) and `evaluate`.
 
-Flow-based modules receive the flows as a `FlowDataset`: a mapping of IP addresses to
-their flows that also holds the whole table of the dataset or window (`flows`).
-Annotating IP by IP is the simplest option, but calling pandas for each of thousands of
-IPs is slow. A module can instead override `annotate_all(ip_addresses, flows_by_ip)`
-(or `detect_all` of a detector) and process the whole table at once, as the SNI, MAC
-and NAT modules do; their results are the same as IP by IP.
 Enable the module in the config:
 
 ```yaml
@@ -351,7 +348,8 @@ The path to a module can be set manually or as `auto` if the module is located i
 The Nmap annotator maps the service and OS evidence of an Nmap XML report to the DAF
 taxonomies. In the passive mode (default) it imports a completed report. In the
 active mode (`mode: active`) DAF runs Nmap itself on the annotated IPs and the
-configured `targets`, skipping IPs already flagged as multi-devices:
+configured `targets`. Like the other IP-based annotators, it collects only for IPs
+without Nmap evidence, and the report is read only when it collects:
 
 ```sh
 python daf.py --config ../examples/nmap/daf_config_nmap_active.yml
@@ -380,25 +378,50 @@ partial: generic Linux does not imply a distribution, and generic router does no
 
 ## Reannotation
 
-DAF supports reannotation using previously saved IP annotation data (`*_ip_data.json`). This allows reuse of computed annotations across datasets, settings, or time periods.
-
-To run reannotation:
+The state JSON (`*_ip_data.json`) holds the evidence of every IP, the processed
+datasets (SHA-256) and windows. `--reannotation` updates it in place:
 
 ```sh
+# evaluate again with the current configuration, nothing is collected
 python3 daf.py --config daf_config.yml --reannotation dataset_ip_data.json
+
+# add new data: flow evidence of all its IPs (old and new) is added
 python3 daf.py --config daf_config.yml --reannotation dataset_ip_data.json --dataset new_flows.csv
+
+# also run IP-based annotators for IPs without their data
+python3 daf.py --config daf_config.yml --reannotation dataset_ip_data.json --dataset new_flows.csv --ip-annotators
 ```
 
-- If `--dataset` is provided, DAF compares dataset IPs to those in the annotation file.
-- Existing annotations are reused for known IPs.
-- Annotators run only for new/unseen IPs.
-- If no new IPs are found, no module is started.
+- IP-based annotators run only on the first run (no state), with `--ip-annotators` or
+  `--ip-only`, and only for IPs without their data. Otherwise IPs without it are
+  reported in a warning.
+- A dataset whose hash is in the state is refused. Delete its entry from `datasets` to
+  process it again.
+- Failed lookups (e.g. Shodan timeouts) are not saved and are tried again with
+  `--ip-annotators`.
+
+### IP data during a long capture
+
+Shodan or reverse DNS answers can change while a long capture runs. Run DAF with
+`--ip-only` on the data captured so far, e.g. every hour:
+
+```sh
+python3 daf.py --config daf_config.yml --dataset capture_part1.csv --ip-only
+python3 daf.py --config daf_config.yml --dataset capture_part2.csv --ip-only --reannotation capture_part1_ip_data.json
+```
+
+It only collects IP-based data for new IPs and saves the state. After the capture, add
+the whole capture to the same state; the saved IP data is reused:
+
+```sh
+python3 daf.py --config daf_config.yml --dataset capture.csv --reannotation capture_part1_ip_data.json
+```
 
 ### Use Cases
 
-1. **Configuration tuning**: Run annotation multiple times with different settings of `min_annotator_count`; reannotation avoids repeating expensive operations.
-2. **Large dataset partitioning**: Split large datasets and run DAF sequentially; reannotation remembers previously annotated IPs.
-3. **Time-sensitive annotations**: For time-dependent annotators(`hostname_annotator`,`shodan_annotator`, etc.), reuse previous annotation data for consistency.
+1. **Configuration tuning**: evaluate again with different thresholds or databases without collecting anything.
+2. **Large datasets**: split the data into files and add them one by one, the result is the same as one run.
+3. **Time-sensitive annotations**: collect `hostname_annotator` and `shodan_annotator` data during the capture with `--ip-only`.
 
 ## Printed Statistics
 
@@ -414,7 +437,7 @@ After annotation, DAF prints a summary:
     - Number of annotations per module  
     - Tag frequency per annotator  
 - **Special conditions**:  
-    - `multi_device`: IPs with conflicting annotations (possible NAT)  
+    - `multi_device`: IPs with more devices (possible NAT)  
     - `hand_miss`: IPs where hand annotator override the result  
     - `one_miss`: Valid label discarded due to one conflicting outlier
 

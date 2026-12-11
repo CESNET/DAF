@@ -12,3 +12,4 @@ This module provides annotation functionality using the Shodan API. It first che
 - `http_request_timeout` (int): Timeout for HTTP requests in seconds (default: `5`).
 - `max_timeouts` (int): Maximum number of allowed HTTP request timeouts before aborting (default: `5`).
 - `base_wait_time` (int): Base wait time in seconds between retries (default: `10`).
+- `api_interval` (float): Minimal time in seconds between two requests of the main API (default: `1`, the Shodan API limit is about one request per second). A rate limit answer (HTTP 429) is retried like a timeout.

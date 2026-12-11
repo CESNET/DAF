@@ -17,8 +17,7 @@ from typing import Optional
 import pandas as pd
 
 from config import Requirement
-from core import FlowAnnotator
-from dataset import FlowDataset
+from core import FlowAnnotator, ordered_union
 from ip import Annotation
 
 logger = logging.getLogger("MAC Annotator")
@@ -117,11 +116,11 @@ class OUIDatabase:
 
 
 class MACAnnotator(FlowAnnotator):
-    """Annotate IP addresses by the vendor (OUI) of the MAC addresses in their flows.
+    """Annotate IP addresses by the vendor (OUI) of their MAC addresses.
 
-    If an IP uses more than one MAC address, it is flagged as a possible multi-device.
-    If ``daf.dst_ip_field`` is set, MAC addresses of flows destined to the IP are used
-    too, so IPs without source flows are annotated as well.
+    Evidence is the list of distinct MAC addresses of the IP. If ``daf.dst_ip_field``
+    and ``dst_mac_field`` are set, MACs of flows destined to the IP are added too. An IP
+    with more than one MAC is flagged as a possible multi-device.
 
     Attributes
     ----------
@@ -139,158 +138,53 @@ class MACAnnotator(FlowAnnotator):
     DAF_REQUIREMENTS = (Requirement("dst_ip_field", str, default=None), Requirement("src_ip_field", str))
 
     @property
-    def requires_src_flows(self) -> bool:
-        """Annotate IPs without source flows if destination flows are used."""
+    def uses_dst(self) -> bool:
+        """Return whether MACs of destination flows are used."""
 
-        return self.daf_config["dst_ip_field"] is None
+        return self.daf_config["dst_ip_field"] is not None and "dst_mac_field" in self.config
 
     def required_columns(self) -> tuple:
-        """Return the source MAC column.
+        """Return the MAC columns (and the destination IP column if used)."""
 
-        Returns
-        -------
-        tuple
-            Name of the source MAC column.
-        """
-
-        return (self.config["src_mac_field"],)
-
-    @staticmethod
-    def collect_macs(ip, flows_by_ip: Optional[dict], field: str) -> Optional[list]:
-        """Return the distinct MAC addresses of an IP.
-
-        Parameters
-        ----------
-        ip : str
-            Key of the IP in ``flows_by_ip``.
-        flows_by_ip : dict or None
-            Flow DataFrames keyed by IP address.
-        field : str
-            MAC address column.
-
-        Returns
-        -------
-        list or None
-            MAC addresses, or None if there are none.
-        """
-
-        if flows_by_ip is None:
-            return None
-
-        ip_data = flows_by_ip.get(ip, None)
-        if ip_data is not None:
-            macs = ip_data[field].dropna().drop_duplicates().tolist()
-            if len(macs) > 0:
-                return macs
-
-        return None
+        columns = (self.config["src_mac_field"],)
+        if self.uses_dst:
+            columns += (self.daf_config["dst_ip_field"], self.config["dst_mac_field"])
+        return columns
 
     def setup(self) -> None:
         """Load the OUI database."""
 
         self.oui_database = OUIDatabase(self.config["db_file"])
-
-    def before_run(self, ip_addresses: list, flows_by_ip: dict) -> None:
-        """Check the MAC column and group flows by destination IP if configured.
-
-        Parameters
-        ----------
-        ip_addresses : list
-            IP objects that will be annotated.
-        flows_by_ip : dict
-            Flow DataFrames keyed by source IP address string.
-        """
-
-        super().before_run(ip_addresses, flows_by_ip)
-        self._dst_grouped_dfs = None
-        if self.daf_config["dst_ip_field"] is not None and flows_by_ip:
-            self._dst_grouped_dfs = {
-                k: v
-                for k, v in pd.concat(flows_by_ip.values()).groupby(self.daf_config["dst_ip_field"])
-            }
+        if self.daf_config["dst_ip_field"] is not None and "dst_mac_field" not in self.config:
+            logger.warning("'dst_ip_field' is set but 'dst_mac_field' is missing, destination MACs are not used")
 
     @staticmethod
-    def macs_by_ip(flows: pd.DataFrame, src_ip_field: str, field: str) -> dict:
-        """Collect the distinct MAC addresses of all IP addresses at once.
+    def macs_by_ip(flows: pd.DataFrame, ip_field: str, mac_field: str) -> dict:
+        """Return the distinct MACs of every IP, in the order of the flows."""
 
-        Parameters
-        ----------
-        flows : pd.DataFrame
-            Flows of all IP addresses.
-        src_ip_field : str
-            Name of the source IP column.
-        field : str
-            MAC address column.
-
-        Returns
-        -------
-        dict
-            Lists of MAC addresses keyed by IP address string, in the order of the flows.
-        """
-
-        pairs = flows.loc[flows[field].notna(), [src_ip_field, field]].drop_duplicates()
+        pairs = flows.loc[flows[mac_field].notna(), [ip_field, mac_field]].drop_duplicates()
         result = {}
-        for key, mac in zip(pairs[src_ip_field].astype(str).tolist(), pairs[field].tolist()):
+        for key, mac in zip(pairs[ip_field].astype(str).tolist(), pairs[mac_field].tolist()):
             result.setdefault(key, []).append(mac)
         return result
 
-    def annotate_all(self, ip_addresses: list, flows_by_ip) -> None:
-        """Annotate all IP addresses, collecting the source MACs of all flows at once.
+    def collect(self, flows: pd.DataFrame, piece=None) -> dict:
+        """Collect the distinct MACs of every IP."""
 
-        Parameters
-        ----------
-        ip_addresses : list
-            Target IP objects.
-        flows_by_ip : Mapping
-            Flows keyed by source IP address string.
-        """
+        result = self.macs_by_ip(flows, self.daf_config["src_ip_field"], self.config["src_mac_field"])
+        if self.uses_dst:
+            dst_macs = self.macs_by_ip(flows, self.daf_config["dst_ip_field"], self.config["dst_mac_field"])
+            for key, macs in dst_macs.items():
+                result[key] = ordered_union(result.get(key, []), macs)
+        return result
 
-        dataset = FlowDataset.coerce(flows_by_ip, self.daf_config["src_ip_field"])
-        src_macs = self.macs_by_ip(dataset.flows, dataset.src_ip_field, self.config["src_mac_field"])
-        for ip in ip_addresses:
-            self.annotate_macs(ip, src_macs.get(str(ip.ip_addr)))
+    def evaluate(self, ip, evidence) -> None:
+        """Annotate by the single MAC, or flag the IP if it has more of them."""
 
-    def annotate_ip(self, ip, flows) -> None:
-        """Annotate one IP address by its MAC address.
-
-        Parameters
-        ----------
-        ip : IP
-            IP object to annotate.
-        flows : pd.DataFrame or None
-            Source flows of the IP.
-        """
-
-        key = str(ip.ip_addr)
-        self.annotate_macs(
-            ip, self.collect_macs(key, {key: flows} if flows is not None else None, self.config["src_mac_field"])
-        )
-
-    def annotate_macs(self, ip, macs: Optional[list]) -> None:
-        """Annotate one IP address by its source MACs and, if configured, destination MACs.
-
-        Parameters
-        ----------
-        ip : IP
-            IP object to annotate.
-        macs : list or None
-            Distinct source MAC addresses of the IP.
-        """
-
-        if self._dst_grouped_dfs is not None:
-            if "dst_mac_field" not in self.config:
-                logger.warning(
-                    "MAC Annotator:: 'dst_ip_field' set but 'dst_mac_field' is missing in mac_annotator configuration. Skipping MAC annotation of dst IPs."
-                )
-            dst_macs = self.collect_macs(str(ip.ip_addr), self._dst_grouped_dfs, self.config["dst_mac_field"])
-            if dst_macs is not None:
-                macs = (macs or []) + dst_macs
-
-        if macs is not None:
-            if len(macs) > 1:
-                ip.multi_device.append(["MAC", macs])
-                return
-            ip.add_data("mac_annotator", macs)
-
-            group, _class, os_family = self.oui_database.annotation_for(macs[0])
-            ip.add_annotation("mac_annotator", Annotation(group, _class, os_family, None, None))
+        if not evidence:
+            return
+        if len(evidence) > 1:
+            ip.multi_device.append(["MAC", evidence])
+            return
+        group, _class, os_family = self.oui_database.annotation_for(evidence[0])
+        ip.add_annotation(self.name, Annotation(group, _class, os_family, None, None))

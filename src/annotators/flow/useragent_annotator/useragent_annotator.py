@@ -20,6 +20,9 @@ from . import translate_useragent as translate
 
 logger = logging.getLogger("Useragent Annotator")
 
+# OS families of the OS taxonomy
+TAXONOMY_FAMILIES = ("macos", "windows", "linux", "android", "unix")
+
 
 class UserAgentClassifier:
     """Translation of HTTP useragents to DAF annotations.
@@ -31,23 +34,11 @@ class UserAgentClassifier:
 
     @staticmethod
     def most_common(lst: list) -> str:
-        """Function used to get most common element from list.
+        """Return the most common element, None for an empty list or a tie."""
 
-        Parameters
-        ----------
-        lst : list
-            List of elements to get most common from.
-
-        Returns
-        -------
-        str
-            Most common element from list.
-        """
-
-        if len(lst) == 0:
+        counter = Counter(lst).most_common(2)
+        if not counter or (len(counter) == 2 and counter[0][1] == counter[1][1]):
             return None
-        counter = Counter(lst).most_common()
-
         return counter[0][0]
 
     @staticmethod
@@ -159,6 +150,64 @@ class UserAgentClassifier:
                 type = " ".join(s[1:])
 
         return [family, type, version]
+
+    @staticmethod
+    def to_taxonomy(os_family: str, os_type: str) -> tuple:
+        """Translate OS names of the useragent tables to the OS taxonomy (family, type)."""
+
+        # macOS
+        if os_family in ["mac", "ios", "ios/100", "iphone", "ipad", "apple", "watchos"]:
+            if os_family == "iphone":
+                os_family = "macos"
+                os_type = "ios"
+            elif os_family == "ipad":
+                os_family = "macos"
+                os_type = "ipados"
+            else:
+                if os_type is None or os_type == "":
+                    os_type = os_family
+                os_family = "macos"
+
+        # Unix
+        if os_family == "darwin":
+            os_family = "unix"
+            os_type = "darwin"
+        # Linux
+        if os_family in [
+            "chrome",
+            "ubuntu",
+            "rockz",
+            "debian",
+            "fedora",
+            "redhat",
+            "centos",
+            "suse",
+            "gentoo",
+            "arch",
+            "oracel",
+            "linux/100",
+        ]:
+            if os_type == "rockz":
+                os_type = "rocky"
+            elif os_type == "oracel":
+                os_type = "oracle"
+            elif os_type == "chrome":
+                os_type = "chromeos"
+            else:
+                os_type = os_family
+
+            os_family = "linux"
+        # windows
+        if os_family in [
+            "windows",
+            "win",
+            "windows/100",
+        ]:
+            if os_type is None or os_type == "":
+                os_type = os_family
+            os_family = "windows"
+
+        return os_family, os_type
 
     @staticmethod
     def parse_tags(http_useragents: list, min_annotation_count: int) -> list:
@@ -284,8 +333,13 @@ class UserAgentClassifier:
         # Select most common OS
         os_list_len = len(os_list)
         if os_list_len != 0 and os_list_len >= min_annotation_count:
-            os_family = UserAgentClassifier.most_common(os_list)
-            os_family, os_type, os_version = UserAgentClassifier.separate_os_info(os_family)
+            os_name = UserAgentClassifier.most_common(os_list)
+            if os_name is not None:
+                os_family, os_type, os_version = UserAgentClassifier.separate_os_info(os_name)
+            else:
+                # tie of OS names (e.g. two Windows versions): keep the family if it is clear
+                families = [UserAgentClassifier.separate_os_info(name)[0] for name in os_list]
+                os_family = UserAgentClassifier.most_common(families)
 
         # Get info from tags
         t_family, t_type, t_version, t_hw_type, t_hw_sub_type, tags_nat = UserAgentClassifier.parse_tags(
@@ -317,90 +371,12 @@ class UserAgentClassifier:
         if t_hw_type == "mobile" or t_hw_sub_type == "phone":
             _class = "mobile"
 
-        # Taxonomy modifications
-        # macOS
-        if os_family in ["mac", "ios", "ios/100", "iphone", "ipad", "apple", "watchos"]:
-            if os_family == "iphone":
-                os_family = "macos"
-                os_type = "ios"
-            elif os_family == "ipad":
-                os_family = "macos"
-                os_type = "ipados"
-            else:
-                if os_type is None or os_type == "":
-                    os_type = os_family
-                os_family = "macos"
+        os_family, os_type = UserAgentClassifier.to_taxonomy(os_family, os_type)
 
-        # Unix
-        if os_family == "darwin":
-            os_family = "unix"
-            os_type = "darwin"
-        # Linux
-        if os_family in [
-            "chrome",
-            "ubuntu",
-            "rockz",
-            "debian",
-            "fedora",
-            "redhat",
-            "centos",
-            "suse",
-            "gentoo",
-            "arch",
-            "oracel",
-            "linux/100",
-        ]:
-            if os_type == "rockz":
-                os_type = "rocky"
-            elif os_type == "oracel":
-                os_type = "oracle"
-            elif os_type == "chrome":
-                os_type = "chromeos"
-            else:
-                os_type = os_family
-
-            os_family = "linux"
-        # windows
-        if os_family in [
-            "windows",
-            "win",
-            "windows/100",
-        ]:
-            if os_type is None or os_type == "":
-                os_type = os_family
-            os_family = "windows"
-
-        if os_family not in ["macos", "windows", "linux", "android", "unix", None]:
+        if os_family not in TAXONOMY_FAMILIES and os_family is not None:
             logger.debug(f"OS_family {os_family} not in taxonomy, manual fix needed")
 
         return [group, _class, os_family, os_type, os_version, multi_flag]
-
-    @staticmethod
-    def collect_useragents(ip_data, config: dict) -> list:
-        """Function used to collect useragents from flows of one IP address.
-
-        Parameters
-        ----------
-        ip_data : pd.DataFrame
-            Flows of the IP address.
-        config : dict
-            Configuration of the useragent annotator.
-
-        Returns
-        -------
-        list
-            List of useragents for selected IP address.
-        """
-
-        if ip_data is None:
-            return None
-
-        http_useragents = ip_data[config["field"]].dropna().tolist()
-
-        if len(http_useragents) > 0:
-            return http_useragents
-
-        return None
 
     @staticmethod
     def process_useragent(
@@ -513,7 +489,7 @@ class UserAgentAnnotator(FlowAnnotator):
         Requirement("mine_flag", bool),
         Requirement("field", str),
     )
-    DAF_REQUIREMENTS = (Requirement("min_annotation_count", int),)
+    DAF_REQUIREMENTS = (Requirement("min_annotation_count", int), Requirement("src_ip_field", str))
 
     def setup(self) -> None:
         """Load the useragent databases."""
@@ -523,32 +499,28 @@ class UserAgentAnnotator(FlowAnnotator):
         )
 
     def required_columns(self) -> tuple:
-        """Return the useragent column.
-
-        Returns
-        -------
-        tuple
-            Name of the useragent column.
-        """
+        """Return the useragent column."""
 
         return (self.config["field"],)
 
-    def annotate_ip(self, ip, flows) -> None:
-        """Translate the useragents of one IP address and annotate it.
+    def collect(self, flows, piece=None) -> dict:
+        """Collect the distinct useragents of every IP, in first-seen order."""
 
-        Parameters
-        ----------
-        ip : IP
-            IP object to annotate.
-        flows : pd.DataFrame
-            Flows of the IP.
-        """
+        pairs = flows.loc[flows[self.config["field"]].notna(), [self.daf_config["src_ip_field"], self.config["field"]]]
+        pairs = pairs.drop_duplicates()
+        result = {}
+        for key, agent in zip(pairs.iloc[:, 0].astype(str).tolist(), pairs.iloc[:, 1].tolist()):
+            if agent != "":
+                result.setdefault(key, []).append(agent)
+        return result
 
-        http_useragents = UserAgentClassifier.collect_useragents(flows, self.config)
-        processed_useragents = {}
-        if http_useragents is None:
+    def evaluate(self, ip, evidence) -> None:
+        """Translate the useragents of one IP and annotate it."""
+
+        if not evidence:
             return
-        for agent in http_useragents:
+        processed_useragents = {}
+        for agent in evidence:
             UserAgentClassifier.process_useragent(
                 useragents=processed_useragents,
                 agent=agent,
@@ -560,6 +532,7 @@ class UserAgentAnnotator(FlowAnnotator):
                 incomplete=self.config["full_search"],
                 mine_flag=self.config["mine_flag"],
             )
+
         (
             group,
             _class,
@@ -571,11 +544,6 @@ class UserAgentAnnotator(FlowAnnotator):
             processed_useragents,
             self.daf_config["min_annotation_count"],
         )
-        ip.add_annotation(
-            "useragent_annotator",
-            Annotation(group, _class, os_family, os_type, os_version),
-        )
-        ip.add_data("useragent_annotator", http_useragents)
-
-        if len(multi_flag) > 0:
+        ip.add_annotation(self.name, Annotation(group, _class, os_family, os_type, os_version))
+        if multi_flag:
             ip.multi_device.append(["UA", multi_flag])

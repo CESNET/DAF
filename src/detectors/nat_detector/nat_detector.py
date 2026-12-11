@@ -11,14 +11,14 @@ Description: Detect NAT devices with a trained machine-learning model.
 
 import logging
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import pandas as pd
 
-from config import Requirement
+from config import ConfigError, Requirement
 from core import Detector
-from dataset import FlowDataset
 from detectors.common import ProbabilityClassifier
+from windows import TIME_COLUMN, parse_duration
 
 logger = logging.getLogger("NAT detector")
 
@@ -136,134 +136,184 @@ def _map_flow_columns(flows: pd.DataFrame, feature_mapping: dict[str, str]) -> p
     return mapped_flows
 
 
-class NATDetector(Detector):
-    """Detect NAT devices with a trained model or by the number of unique TTL values and source ports.
+def to_ranges(values) -> list:
+    """Compress sorted integers to ``[start, end]`` ranges."""
 
-    If ``model_path`` is configured, the flows of every IP are classified by the
-    :class:`NATClassifier` stored in the file, see :func:`_load_classifier`. Otherwise
-    an IP is flagged as a possible multi-device if its flows contain at least
-    ``min_unique_ttl`` distinct TTL values and ``min_unique_src_ports`` distinct
-    source ports. Zero values are ignored.
+    ranges = []
+    for value in values:
+        if ranges and value == ranges[-1][1] + 1:
+            ranges[-1][1] = value
+        else:
+            ranges.append([value, value])
+    return ranges
+
+
+def from_ranges(ranges: list) -> set:
+    """Expand ``[start, end]`` ranges to a set of integers."""
+
+    return {value for start, end in ranges for value in range(start, end + 1)}
+
+
+class NATDetector(Detector):
+    """Detect NAT devices with a trained model or by unique TTL values and source ports.
+
+    - With ``model_path``: the flows of every piece (window or dataset) are split into
+      parts of ``part_size`` (15 min, the training window) starting at the first flow of
+      the piece. Incomplete parts are skipped. The probability of every part is stored,
+      the IP is flagged if any part reaches ``threshold``.
+    - Without it: the sets of TTL values (``field``) and source ports are stored, the IP
+      is flagged if it has at least ``min_unique_ttl`` TTLs and ``min_unique_src_ports``
+      ports. Zero values are ignored.
     """
 
     name = "nat_detector"
     description = "NAT detection"
     evidence_label = "NAT_detector"
     REQUIREMENTS = (
+        Requirement("model_path", str, default=None),
+        Requirement("threshold", (int, float), required=False, minimum=0, maximum=1),
+        Requirement("part_size", (int, float, str), default="15min"),
         Requirement("field", str, required_if={"model_path": None}),
         Requirement("min_unique_ttl", int, default=5, minimum=0),
         Requirement("min_unique_src_ports", int, default=500, minimum=0),
     )
-    DAF_REQUIREMENTS = (Requirement("src_port_field", str), Requirement("src_ip_field", str))
+    DAF_REQUIREMENTS = (
+        Requirement("src_port_field", str),
+        Requirement("src_ip_field", str),
+        Requirement("timestamp_field", str, default=None),
+    )
     classifier = None
     feature_mapping = None
+
+    def __init__(self, config: dict) -> None:
+        """Check that the model has timestamps to split the flows into parts."""
+
+        super().__init__(config)
+        if self.config["model_path"] is not None and not self.daf_config["timestamp_field"]:
+            raise ConfigError("daf.timestamp_field: required by the NAT detector model")
+        self.part = parse_duration(self.config["part_size"])
+        self._warned = False
+
+    @property
+    def needs_time(self) -> bool:
+        """Return whether the flows must have parsed timestamps."""
+
+        return self.config["model_path"] is not None
+
+    @property
+    def model_name(self) -> str:
+        """Return the file name of the model."""
+
+        return Path(self.config["model_path"]).name
 
     def setup(self) -> None:
         """Load the classifier and its feature mapping if ``model_path`` is configured."""
 
-        if self.config.get("model_path") is not None:
+        if self.config["model_path"] is not None:
             self.classifier = _load_classifier(self.full_config)
             self.feature_mapping = _load_feature_mapping(self.classifier, self.full_config)
 
     def required_columns(self) -> tuple:
-        """Return the mapped model columns, or the TTL and source port columns.
+        """Return the mapped model columns, or the TTL and source port columns."""
 
-        Returns
-        -------
-        tuple
-            Names of the required columns.
-        """
-
-        if self.classifier is not None:
+        if self.config["model_path"] is not None:
+            self.ensure_setup()
             return tuple(dict.fromkeys(self.feature_mapping.values()))
         return (self.config["field"], self.daf_config["src_port_field"])
 
-    def detect_all(self, ip_addresses: list, flows_by_ip) -> Optional[dict]:
-        """Count unique TTL values and source ports of all IP addresses at once.
-
-        With a model, every IP is classified separately by :meth:`detect`.
-
-        Parameters
-        ----------
-        ip_addresses : list
-            Target IP objects.
-        flows_by_ip : Mapping
-            Flows keyed by source IP address string.
-
-        Returns
-        -------
-        dict or None
-            Results of :meth:`detect` keyed by IP address string, None with a model.
-        """
+    def collect(self, flows: pd.DataFrame, piece=None) -> dict:
+        """Collect the part probabilities (model) or the TTL and port sets (heuristic)."""
 
         if self.classifier is not None:
-            return None
+            return self.collect_parts(flows, piece)
 
-        dataset = FlowDataset.coerce(flows_by_ip, self.daf_config["src_ip_field"])
-        flows = dataset.flows
-        src = dataset.src_ip_field
-        ttl_field = self.config["field"]
-        port_field = self.daf_config["src_port_field"]
+        src = self.daf_config["src_ip_field"]
+        result = {}
+        for column, key in ((self.config["field"], "ttl"), (self.daf_config["src_port_field"], "src_ports")):
+            pairs = flows.loc[flows[column].notna() & (flows[column] != 0), [src, column]].drop_duplicates()
+            for address, values in pairs.groupby(pairs[src].astype(str))[column]:
+                result.setdefault(address, {"ttl": [], "src_ports": []})[key] = sorted(values.astype(int).tolist())
+        for evidence in result.values():
+            evidence["src_ports"] = to_ranges(evidence["src_ports"])
+        return result
 
-        ttl = flows.loc[flows[ttl_field] != 0, [src, ttl_field]]
-        unique_ttl = ttl.groupby(src)[ttl_field].nunique()
-        ports = flows.loc[flows[port_field] != 0, [src, port_field]]
-        unique_ports = ports.groupby(src)[port_field].nunique()
-        unique_ttl = {str(key): int(value) for key, value in unique_ttl.items()}
-        unique_ports = {str(key): int(value) for key, value in unique_ports.items()}
+    def collect_parts(self, flows: pd.DataFrame, piece) -> dict:
+        """Classify every complete part of the piece for every source IP."""
 
-        results = {}
-        for ip in ip_addresses:
-            key = str(ip.ip_addr)
-            if key not in dataset:
-                continue
-            unique_ttl_values = unique_ttl.get(key, 0)
-            unique_src_ports = unique_ports.get(key, 0)
-            results[key] = {
-                "detected": unique_ttl_values >= self.config["min_unique_ttl"]
-                and unique_src_ports >= self.config["min_unique_src_ports"],
-                "unique_ttl_values": unique_ttl_values,
-                "unique_src_ports": unique_src_ports,
-            }
-        return results
+        if piece is None or flows.empty:
+            return {}
+        offsets = (flows[TIME_COLUMN] - piece.start) // self.part
+        complete = piece.start + (offsets + 1) * self.part <= piece.end
+        flows = flows[complete]
+        if flows.empty:
+            return {}
 
-    def detect(self, ip, flows) -> dict:
-        """Classify one IP address, or count its unique TTL values and source ports.
+        src = self.daf_config["src_ip_field"]
+        mapped = _map_flow_columns(flows, self.feature_mapping)
+        groups = mapped.groupby([mapped[src].astype(str), offsets[complete].astype(int)])
+        features = groups.agg(**self.classifier.aggregation)[list(self.classifier.feature_names)]
+        positive = list(self.classifier.model.classes_).index(self.classifier.positive_label)
+        probabilities = self.classifier.model.predict_proba(features)[:, positive]
 
-        Parameters
-        ----------
-        ip : IP
-            IP object to check.
-        flows : pd.DataFrame
-            Flows of the IP.
+        result = {}
+        for (address, offset), probability in zip(features.index, probabilities):
+            start = (piece.start + int(offset) * self.part).isoformat()
+            evidence = result.setdefault(address, {"model": self.model_name, "parts": []})
+            evidence["parts"].append([start, round(float(probability), 6)])
+        return result
 
-        Returns
-        -------
-        dict
-            ``detected`` decision with the probability or the counted values.
-        """
+    def merge(self, old: dict, new: dict) -> dict:
+        """Merge part probabilities, or TTL and port sets."""
 
-        if self.classifier is not None:
-            mapped_ip_flows = _map_flow_columns(flows, self.feature_mapping)
-            is_nat, probability = self.classifier.classify(mapped_ip_flows)
-            return {
-                "detected": is_nat,
-                "probability": probability,
-                "threshold": self.classifier.threshold,
-                "model": type(self.classifier.model).__name__,
-            }
-
-        ttl_values = flows[self.config["field"]]
-        src_ports = flows[self.daf_config["src_port_field"]]
-        ttl_values = ttl_values[ttl_values != 0]
-        src_ports = src_ports[src_ports != 0]
-
-        unique_ttl_values = int(ttl_values.nunique())
-        unique_src_ports = int(src_ports.nunique())
-
+        if "parts" in old:
+            known = {start for start, _ in old["parts"]}
+            parts = old["parts"] + [part for part in new.get("parts", []) if part[0] not in known]
+            return {"model": old["model"], "parts": sorted(parts)}
         return {
+            "ttl": sorted(set(old["ttl"]) | set(new.get("ttl", []))),
+            "src_ports": to_ranges(sorted(from_ranges(old["src_ports"]) | from_ranges(new.get("src_ports", [])))),
+        }
+
+    def warn_once(self, message: str) -> None:
+        """Log a warning about the evidence only once per run."""
+
+        if not self._warned:
+            self.logger.warning(message)
+            self._warned = True
+
+    def evaluate(self, ip, evidence) -> None:
+        """Flag the IP if a part reaches the threshold, or if it has enough TTLs and ports."""
+
+        if not evidence:
+            return
+        if ("parts" in evidence) != (self.classifier is not None):
+            self.warn_once("Evidence was collected in the other mode (model / heuristic), it is not evaluated")
+            return
+
+        if self.classifier is not None:
+            if evidence["model"] != self.model_name:
+                self.warn_once(f"Evidence was collected with model {evidence['model']}, not {self.model_name}")
+            threshold = self.classifier.threshold
+            detected = [part for part in evidence["parts"] if part[1] >= threshold]
+            result = {
+                "detected": bool(detected),
+                "parts": len(evidence["parts"]),
+                "max_probability": max(probability for _, probability in evidence["parts"]),
+                "threshold": threshold,
+            }
+            ip.add_data(self.name, result)
+            if detected:
+                self.flag(ip, {"model": evidence["model"], "threshold": threshold, "parts": detected})
+            return
+
+        unique_ttl_values = len(evidence["ttl"])
+        unique_src_ports = len(from_ranges(evidence["src_ports"]))
+        result = {
             "detected": unique_ttl_values >= self.config["min_unique_ttl"]
             and unique_src_ports >= self.config["min_unique_src_ports"],
             "unique_ttl_values": unique_ttl_values,
             "unique_src_ports": unique_src_ports,
         }
+        ip.add_data(self.name, result)
+        if result["detected"]:
+            self.flag(ip, result)

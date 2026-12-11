@@ -59,3 +59,23 @@ def module(path: Path):
     """Import a shipped module file under the name DAF uses, e.g. ``annotators.x.x``."""
 
     return importlib.import_module(".".join(path.relative_to(SRC).with_suffix("").parts))
+
+
+def evaluate(annotator, evidence: dict, *addresses: str) -> dict:
+    """Evaluate the evidence of the given (or all evidence) IPs, return IP objects by address."""
+
+    annotator.ensure_setup()
+    result = {}
+    for address in addresses or evidence:
+        ip = IP(address)
+        annotator.evaluate(ip, evidence.get(address))
+        result[address] = ip
+    return result
+
+
+def run_flows(annotator, flows: pd.DataFrame, piece=None) -> dict:
+    """Collect evidence of a flow module and evaluate it, return IP objects by address."""
+
+    annotator.ensure_setup()
+    annotator.columns(list(flows.columns))
+    return evaluate(annotator, annotator.collect(flows, piece))

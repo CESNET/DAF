@@ -22,9 +22,8 @@ from annotation import Annotation
 from config import ConfigLoader
 from core import IPSource
 from loader import ModuleLoader
-from pipeline import DAFRunner, WindowedDAFRunner
+from pipeline import DAFRunner
 from taxonomy_checker import TaxonomyChecker
-from windows import WindowConfig
 
 logger = logging.getLogger("DAF")
 
@@ -181,9 +180,24 @@ class DAFApplication:
 
         parser.add_argument(
             "--reannotation",
-            help="Filling the raw annotation information file into this parameter process to reannotate dataset. Default: disabled",
+            help="State JSON of a previous run. Without --dataset its evidence is evaluated again, "
+            "with --dataset the new data is added to it. The file is updated in place. "
+            "IP-based annotators are not run, see --ip-annotators.",
             type=str,
             default=None,
+        )
+
+        parser.add_argument(
+            "--ip-annotators",
+            help="With --reannotation, run IP-based annotators too, only for IPs that have no data from them yet.",
+            action="store_true",
+        )
+
+        parser.add_argument(
+            "--ip-only",
+            help="Only run IP-based annotators on the IPs of --dataset and save the state "
+            "(e.g. during a long capture).",
+            action="store_true",
         )
 
         return parser.parse_args(argv)
@@ -211,21 +225,12 @@ class DAFApplication:
             and not any(isinstance(module, IPSource) for module in self.modules)
         ):
             raise ValueError("No dataset, reannotation file, or module input specified. Exiting.")
+        if getattr(self.arg, "ip_only", False) and self.arg.dataset is None:
+            raise ValueError("--ip-only needs --dataset")
 
     def create_runner(self) -> DAFRunner:
-        """Create the runner of the configured annotation process.
+        """Create the runner of the annotation process."""
 
-        Returns
-        -------
-        DAFRunner
-            :class:`pipeline.WindowedDAFRunner` if windowing is enabled and a dataset
-            is given, otherwise :class:`pipeline.DAFRunner`.
-        """
-
-        if WindowConfig.is_enabled(self.config):
-            if self.arg.dataset is not None:
-                return WindowedDAFRunner(self.arg, self.config, self.modules)
-            logger.info("No dataset given, windowing is not used.")
         return DAFRunner(self.arg, self.config, self.modules)
 
     def run(self) -> None:
@@ -236,9 +241,7 @@ class DAFApplication:
         if self.arg.reannotation is not None:
             logger.info(f"Working with reannotation file: {self.arg.reannotation}")
         if self.arg.dataset is not None and self.arg.reannotation is not None:
-            logger.info(
-                "Both dataset and reannotation file specified. Reannotation will be performed on the dataset."
-            )
+            logger.info("Both dataset and reannotation file specified, the dataset is added to the state.")
 
         self.load()
         runner = self.create_runner()

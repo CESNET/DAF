@@ -144,6 +144,7 @@ class HandAnnotator(IPAnnotator):
     """
 
     name = "hand_annotator"
+    collects = False
     description = "hand annotation"
     REQUIREMENTS = (Requirement("db", str, path="file"),)
 
@@ -152,15 +153,9 @@ class HandAnnotator(IPAnnotator):
 
         self.rules = HandAnnotationRules(Path(self.config["db"]))
 
-    def annotate_ip(self, ip) -> None:
-        """Annotate one IP address with the matching hand annotation rule.
-
-        Parameters
-        ----------
-        ip : IP
-            IP object to annotate.
-        """
+    def evaluate(self, ip, evidence=None) -> None:
+        """Annotate the IP with the matching rule. Rules are always read from ``db``."""
 
         labels = self.rules.lookup(ip.ip_addr)
         if labels is not None:
-            ip.add_annotation("hand_annotator", Annotation(*labels))
+            ip.add_annotation(self.name, Annotation(*labels))

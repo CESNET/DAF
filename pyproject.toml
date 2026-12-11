@@ -37,12 +37,12 @@ py-modules = [
   "config",
   "core",
   "daf",
-  "dataset",
   "ip",
   "ip_ranges",
   "loader",
   "output",
   "pipeline",
+  "state",
   "stats",
   "taxonomy_checker",
   "windows"
