@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "daf"
-version = "1.0.0"
+version = "2.0.0"
 authors = [
   { name="Matej Hulák", email="hulak@cesnet.com" },
   { name="Josef Koumar", email="koumar@cesnet.com" },
