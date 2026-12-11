@@ -2,19 +2,19 @@
 
 **Module:** `HostnameAnnotator` in `hostname_annotator.py`, an IP-based annotator (`IPAnnotator`). It needs only the IP address and in windowed processing runs once per IP.
 
-The Hostname Annotator uses reverse DNS lookups to obtain the hostname of a device, which is then compared against its database. To function correctly, hostname annotation patterns must be defined in the following CSV files: `full-math.csv`, `sequences.csv`, and `subsequences.csv`. Each file requires a specific format, described below.
+The Hostname Annotator uses reverse DNS lookups to obtain the hostname of a device, which is then compared against its database. To function correctly, hostname annotation patterns must be defined in the following CSV files: `full-match.csv`, `sequences.csv`, and `subsequences.csv`. Each file requires a specific format, described below. `sequences.csv` and `subsequences.csv` are in `dbs/`. `full-match.csv` holds real hostnames and is not in the repository: create your own (the header alone is enough).
 
 ## Parameters
 
-- `full_db` (str): Path to the database file.
-- `sequences_db` (str): Name of the field containing MAC addresses to annotate.
-- `subsequences_db` (str): Name of the field containing MAC addresses to annotate.
+- `full_db` (str): Path to `full-match.csv`.
+- `sequences_db` (str): Path to `sequences.csv`.
+- `subsequences_db` (str): Path to `subsequences.csv`.
 
 ## Database Format
 
 Each database is a CSV file with the following columns:
 
-### `full-math.csv`
+### `full-match.csv`
 
 | Column      | Description                                                                                      |
 |-------------|--------------------------------------------------------------------------------------------------|
