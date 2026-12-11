@@ -15,6 +15,7 @@ from typing import Optional, Tuple
 import pandas as pd
 
 from ip import IP
+from output import DatasetAnnotator
 
 logger = logging.getLogger("Stats")
 
@@ -90,7 +91,7 @@ class AnnotationStatistics:
         self,
         ip_addresses: list,
         df: pd.DataFrame = None,
-        flow_stats: Optional[Tuple[int, int]] = None,
+        flow_stats: Optional[Tuple[int, int, int]] = None,
     ) -> None:
         """Log a summary of the annotation process.
 
@@ -101,7 +102,7 @@ class AnnotationStatistics:
         df : pd.DataFrame, optional
             Annotated flows, used to count annotated flows.
         flow_stats : tuple, optional
-            ``(flow_count, annotated_flow_count)`` used when the annotated flows are not
+            ``(flow_count, labelled_flow_count, nat_flow_count)`` used when the annotated flows are not
             kept in memory, e.g. in windowed processing.
         """
 
@@ -155,16 +156,15 @@ class AnnotationStatistics:
 
         # Dataset annotation summary
         if df is not None:
-            fields = ["group", "_class", "os_family", "os_type", "os_version"]
-            rows_annotated = df[fields].notna().any(axis=1).sum()
-            flow_stats = (len(df.index), rows_annotated)
+            flow_stats = (len(df.index), *DatasetAnnotator.count(df))
 
         if flow_stats is not None:
-            flow_count, rows_annotated = flow_stats
+            flow_count, rows_annotated, rows_nat = flow_stats
             logger.info("Dataset annotation summary:")
             logger.info(f"  -- Flow count: {flow_count}")
-            logger.info(f"  -- Successfully annotated: {rows_annotated}")
-            logger.info(f"  -- Without annotation: {flow_count - rows_annotated}")
+            logger.info(f"  -- Successfully annotated (without possible NAT): {rows_annotated}")
+            logger.info(f"  -- Possible NAT: {rows_nat}")
+            logger.info(f"  -- Without annotation: {flow_count - rows_annotated - rows_nat}")
 
         # Miss summary
         logger.info("Annotation fails:")

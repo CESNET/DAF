@@ -170,6 +170,9 @@ def test_annotate_dataset(tmp_path):
     assert modules[0].calls == ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
     flows = pd.read_csv(tmp_path / "flows_annotated.csv")
     assert len(flows) == len(ROWS)
+    # flows of a possible NAT IP are marked
+    nat = flows.groupby("SRC_IP")["possible_NAT"].all()
+    assert nat["10.0.0.3"] and not nat["10.0.0.1"]
 
 
 def test_who_flagged_the_ip_is_kept(tmp_path):

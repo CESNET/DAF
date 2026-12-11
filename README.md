@@ -60,7 +60,7 @@ Output files are saved next to the selected dataset. A timestamped example with
 
 ## Outputs
 
-- `*_annotated.csv`: Dataset with appended annotations  
+- `*_annotated.csv`: Dataset with appended annotations and `possible_NAT` of the source IP  
 - `*_ip_annotation_list.csv`: Final (and optionally per-annotator) annotation of every IP  
 - `*_ip_data.json`: State of the run: evidence of every IP, see [Reannotation](#reannotation)  
 - Logs to console or file  
@@ -431,6 +431,7 @@ After annotation, DAF prints a summary:
 
 - **Total IPs**: Count of processed IP addresses.
 - **Successfully annotated IPs**: IPs with a non-empty final annotation.
+- **Flows**: labelled flows of IPs without possible NAT, flows of possible NAT IPs and flows without a label.
 - **Missing/incomplete annotations**:  
     - No consensus among annotators  
     - Conflicting labels or insufficient support  

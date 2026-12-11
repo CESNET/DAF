@@ -22,6 +22,7 @@ from config import Configurable, Requirement
 logger = logging.getLogger("Output")
 
 ANNOTATION_FIELDS = ("group", "_class", "os_family", "os_type", "os_version")
+NAT_FIELD = "possible_NAT"
 
 
 class OutputPaths:
@@ -214,9 +215,9 @@ class DatasetAnnotator:
 
         self.src_ip_field = src_ip_field
         table = pd.DataFrame(
-            [ip.final_annotation.ret_annotation() for ip in ip_addresses],
+            [ip.final_annotation.ret_annotation() + [bool(ip.multi_device)] for ip in ip_addresses],
             index=pd.Index([str(ip.ip_addr) for ip in ip_addresses], name="ip_address"),
-            columns=ANNOTATION_FIELDS,
+            columns=ANNOTATION_FIELDS + (NAT_FIELD,),
         )
         self.annotation_table = table[~table.index.duplicated()]
 
@@ -236,8 +237,17 @@ class DatasetAnnotator:
 
         annotations = self.annotation_table.reindex(flows[self.src_ip_field].astype(str))
         annotations.index = flows.index
-        flows[list(ANNOTATION_FIELDS)] = annotations
+        flows[list(ANNOTATION_FIELDS) + [NAT_FIELD]] = annotations
+        flows[NAT_FIELD] = flows[NAT_FIELD].fillna(False).astype(bool)
         return flows
+
+    @staticmethod
+    def count(flows: pd.DataFrame) -> Tuple[int, int]:
+        """Return the number of labelled flows of IPs without NAT and of NAT flows."""
+
+        nat = flows[NAT_FIELD]
+        labelled = flows[list(ANNOTATION_FIELDS)].notna().any(axis=1) & ~nat
+        return int(labelled.sum()), int(nat.sum())
 
     def write(self, flows: pd.DataFrame, filename: str) -> pd.DataFrame:
         """Annotate the flows and save them.
@@ -280,18 +290,21 @@ class DatasetAnnotator:
         Returns
         -------
         tuple
-            Number of flows and number of annotated flows.
+            Number of flows, of labelled flows without NAT and of NAT flows.
         """
 
         logger.info("  -- Annotating dataset and saving to file...")
         flow_count = 0
         annotated_count = 0
+        nat_count = 0
         first_chunk = True
 
         for flows in pd.read_csv(dataset, delimiter=delimiter, low_memory=False, chunksize=chunk_size):
             flows = self.annotate(flows)
             flow_count += len(flows)
-            annotated_count += int(flows[list(ANNOTATION_FIELDS)].notna().any(axis=1).sum())
+            labelled, nat = self.count(flows)
+            annotated_count += labelled
+            nat_count += nat
             flows.to_csv(filename, index=False, mode="w" if first_chunk else "a", header=first_chunk)
             first_chunk = False
 
@@ -300,7 +313,7 @@ class DatasetAnnotator:
             self.annotate(flows).to_csv(filename, index=False)
 
         logger.info(f"Annotated dataset saved to {filename}")
-        return flow_count, annotated_count
+        return flow_count, annotated_count, nat_count
 
 
-__all__ = ["ANNOTATION_FIELDS", "AnnotationListExporter", "DatasetAnnotator", "OutputPaths"]
+__all__ = ["ANNOTATION_FIELDS", "NAT_FIELD", "AnnotationListExporter", "DatasetAnnotator", "OutputPaths"]
