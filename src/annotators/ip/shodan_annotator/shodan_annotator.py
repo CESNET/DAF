@@ -197,6 +197,8 @@ class ShodanClient:
             _class = "mobile"
         else:
             if len(ports) > 0:
+                # Only known service ports give a group, other open ports say nothing
+                # (e.g. a workstation with port 79 open is not a server)
                 group = "server"
                 # First handle other ports and at the end handle web ports
                 if 53 in ports:
@@ -205,7 +207,8 @@ class ShodanClient:
                     _class = "dhcp"
                 elif 123 in ports:
                     _class = "ntp"
-                elif set([179, 264]) & set(ports):
+                elif set([179, 264]) & set(ports) and 10250 not in ports:
+                    # BGP on a Kubernetes node (kubelet 10250) is Calico, not a router
                     group = "net-device"
                     _class = "core router"
                 elif set([25, 110, 587, 993, 995]) & set(ports):
@@ -214,6 +217,8 @@ class ShodanClient:
                     _class = "vpn"
                 elif set([80, 443, 8080, 8443]) & set(ports):
                     _class = "web"
+                else:
+                    group = None
             else:
                 if group is None and os_family is not None:
                     group = "end-device"

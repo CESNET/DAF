@@ -73,7 +73,21 @@ def test_failed_requests_are_not_saved(tmp_path, monkeypatch):
     assert timeouts.collect(["192.0.2.1"]) == {}
 
 
+def test_unknown_port_gives_no_group():
+    assert shodan.ShodanClient.to_annotation(None, [79]) == (None, None, None, None, None)
+    assert shodan.ShodanClient.to_annotation(None, [79, 443])[:2] == ("server", "web")
 
+
+def test_bgp_on_kubernetes_node_is_not_a_router():
+    assert shodan.ShodanClient.to_annotation(None, [161, 179])[:2] == ("net-device", "core router")
+    assert shodan.ShodanClient.to_annotation(None, [22, 179, 10250])[:2] == (None, None)
+    assert shodan.ShodanClient.to_annotation(None, [179, 443, 10250])[:2] == ("server", "web")
+
+
+def test_unknown_os_type_keeps_family():
+    annotation = shodan.Annotation(*shodan.ShodanClient.to_annotation("Linux", [22]))
+
+    assert annotation.ret_annotation() == [None, None, "linux", None, None]
 
 
 def test_rate_limit_is_retried(tmp_path, monkeypatch):
