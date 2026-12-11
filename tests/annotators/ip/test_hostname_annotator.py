@@ -47,3 +47,19 @@ def test_hostname_is_exported(monkeypatch, tmp_path):
 
     assert ip.data["hostname_annotator"] == "pc1.example.org"
 
+
+def test_rules(monkeypatch, tmp_path):
+    module_ = annotator(monkeypatch, tmp_path, {})
+    module_.ensure_setup()
+    rules = module_.rules
+
+    def label(name):
+        annotation = rules.annotation_for(name)
+        return annotation.ret_annotation()[:4] if annotation else None
+
+    assert label("pc-debian.example.cz") == ["end-device", "workstation", "linux", "debian"]
+    assert label("test-centos8.vm.example.cz") == [None, None, "linux", "centos"]
+    assert label("upsy-nas.example.cz") == ["server", "nas", None, None]
+    assert label("dns-r1.sin.example.cz") == ["server", "dns", None, None]
+    for name in ("guacamole.vm.example.cz", "ldap-dev.example.cz", "mdnasimbhuiyan_laptop.example.cz", "cl54-ji-telc.example.cz"):
+        assert label(name) is None, name

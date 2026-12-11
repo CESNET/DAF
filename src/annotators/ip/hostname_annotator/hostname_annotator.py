@@ -98,12 +98,17 @@ class HostnameRules:
             Rules of different groups finish the search without an annotation.
         """
 
-        groups = [rule["group"] for rule in rules]
-        classes = [rule["class"] for rule in rules]
         if not rules:
             return None, False
-        first = rules[0]
+        os_rules = [rule for rule in rules if isinstance(rule["os-family"], str)]
+        first = os_rules[0] if os_rules else rules[0]
         labels = (first["os-family"], first["os-type"], first["os-version"])
+        # Rules without a group (OS names) do not decide the group
+        device_rules = [rule for rule in rules if isinstance(rule["group"], str)]
+        if not device_rules:
+            return Annotation(None, None, *labels), False
+        groups = [rule["group"] for rule in device_rules]
+        classes = [rule["class"] for rule in device_rules]
         if len(groups) == 1 or (len(set(groups)) == 1 and len(set(classes)) == 1):
             return Annotation(groups[0], classes[0], *labels), True
         if len(set(groups)) == 1:
