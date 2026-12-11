@@ -43,3 +43,8 @@ def test_tie_gives_no_value():
     assert annotation.os_family == "linux"
     assert annotation.os_type is None
 
+
+def test_linux_name_gives_family_without_type():
+    database = sni.SNIDatabase(str(DB))
+
+    assert database.get_os(["mirrors.fedoraproject.org", None])[:2] == ["linux", None]

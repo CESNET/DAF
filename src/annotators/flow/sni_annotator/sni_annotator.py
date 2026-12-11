@@ -116,6 +116,8 @@ class SNIDatabase:
             os_type = "android"
             group = "end-device"
             _class = "mobile"
+        if os == "linux":  # a Linux name shared by more distributions, no type
+            os_family = "linux"
         if os in ["ubuntu", "mint"]:
             os_family = "linux"
             os_type = "ubuntu"

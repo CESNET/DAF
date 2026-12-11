@@ -285,3 +285,16 @@ weatherapi.market.xiaomi.com,*,android
 resolver.msg.xiaomi.net,*,android
 app.chat.global.xiaomi.net,*,android
 au.ff.avast.sec.miui.com,*,android
+settings-win.data.microsoft.com,*,windows
+v10.events.data.microsoft.com,*,windows
+www.msftconnecttest.com,*,windows
+wdcp.microsoft.com,*,windows
+client.wns.windows.com,*,windows
+fe3cr.delivery.mp.microsoft.com,*,windows
+slscr.update.microsoft.com,*,windows
+watson.events.data.microsoft.com,*,windows
+esm.ubuntu.com,*,ubuntu
+archive.ubuntu.com,*,ubuntu
+mirrors.fedoraproject.org,*,linux
+security.debian.org,*,debian
+deb.debian.org,*,debian
